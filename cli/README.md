@@ -149,7 +149,7 @@ Settings → API keys with `view_project` and `manage_context`.
 | Variable | Purpose |
 |---|---|
 | `ORCHESTRAI_API_KEY` | API key; overrides stored credentials (CI). |
-| `ORCHESTRAI_API_URL` | API base URL (default `https://orchestrai-api-production.up.railway.app`). |
+| `ORCHESTRAI_API_URL` | API base URL (default `https://api.orchestrai.io`). |
 | `ORCHESTRAI_PROJECT_ID` | Team space id; overrides `.orchestrai/config.json`. |
 | `ORCHESTRAI_APP_URL` | Web app URL used in links (default `https://app.orchestrai.io`). |
 | `ORCHESTRAI_WS_URL` | WebSocket endpoint for `ask` (default: the API URL with `ws(s)://…/ws`). |

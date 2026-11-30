@@ -30,7 +30,7 @@ const cred = (apiUrl: string, key = 'ork_0123456789abcdef'): StoredCredential =>
 describe('config', () => {
   it('defaults to production hosts and validates inputs', () => {
     const c = loadConfig({ ORCHESTRAI_CONFIG_DIR: '/x' });
-    assert.equal(c.apiUrl, 'https://orchestrai-api-production.up.railway.app');
+    assert.equal(c.apiUrl, 'https://api.orchestrai.io');
     assert.equal(c.webUrl, 'https://app.orchestrai.io');
     assert.equal(c.projectId, null);
     assert.throws(() => loadConfig({ ORCHESTRAI_API_KEY: 'sk-123' }), /ork_/);

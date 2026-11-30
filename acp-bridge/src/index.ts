@@ -23,7 +23,7 @@ Usage:
 
 Environment:
   ORCHESTRAI_API_KEY        API key (ork_…) — overrides the stored sign-in
-  ORCHESTRAI_API_URL        API base URL (default https://orchestrai-api-production.up.railway.app)
+  ORCHESTRAI_API_URL        API base URL (default https://api.orchestrai.io)
   ORCHESTRAI_WEB_URL        Web app URL for links (default https://app.orchestrai.io)
   ORCHESTRAI_PROJECT_ID     Pin every new conversation to this project
   ORCHESTRAI_KEYCHAIN=0     Store the key in ~/.config/orchestrai/credentials.json instead of the OS keychain

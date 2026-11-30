@@ -15,7 +15,7 @@ import (
 )
 
 // DefaultAPIURL is the production backend used when nothing else is configured.
-const DefaultAPIURL = "https://orchestrai-api-production.up.railway.app"
+const DefaultAPIURL = "https://api.orchestrai.io"
 
 // DefaultAppURL is the production web app (device approval, billing, rooms).
 const DefaultAppURL = "https://app.orchestrai.io"

@@ -87,7 +87,7 @@ avante.nvim `acp_providers`, agent-shell `agent-shell-make-agent-config`).
 | Variable | Default | Purpose |
 |---|---|---|
 | `ORCHESTRAI_API_KEY` | — | `ork_…` API key; overrides the stored sign-in |
-| `ORCHESTRAI_API_URL` | `https://orchestrai-api-production.up.railway.app` | API base URL (https; http only for localhost) |
+| `ORCHESTRAI_API_URL` | `https://api.orchestrai.io` | API base URL (https; http only for localhost) |
 | `ORCHESTRAI_WEB_URL` | `https://app.orchestrai.io` | Web app, used for approval / billing / conversation links |
 | `ORCHESTRAI_PROJECT_ID` | — | Create every new conversation in this project (skips the picker) |
 | `ORCHESTRAI_KEYCHAIN` | on | `0` stores the key in the credentials file instead of the OS keychain |

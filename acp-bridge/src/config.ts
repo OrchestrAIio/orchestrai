@@ -5,7 +5,7 @@ export const PACKAGE_NAME = '@orchestrai/acp';
 export const PACKAGE_VERSION = '0.1.0';
 
 /** Production API host (backend-go on Railway; see web-qwik/vercel.json rewrites). */
-export const DEFAULT_API_URL = 'https://orchestrai-api-production.up.railway.app';
+export const DEFAULT_API_URL = 'https://api.orchestrai.io';
 /** Production web app (FRONTEND_URL in production). */
 export const DEFAULT_WEB_URL = 'https://app.orchestrai.io';
 

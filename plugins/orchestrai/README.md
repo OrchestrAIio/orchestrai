@@ -51,7 +51,7 @@ Export the key in the shell profile that starts Claude Code:
 ```bash
 export ORCHESTRAI_API_KEY=ork_...
 # Optional: a self-hosted or staging API. The default is the production API.
-export ORCHESTRAI_API_URL=https://orchestrai-api-production.up.railway.app
+export ORCHESTRAI_API_URL=https://api.orchestrai.io
 ```
 
 The MCP config reads the key as `Authorization: Bearer ${ORCHESTRAI_API_KEY}`, so the key is never
@@ -149,5 +149,5 @@ CI runs it from `.github/workflows/claude-plugin.yml`.
 
 | What | Default |
 |---|---|
-| API and MCP | `https://orchestrai-api-production.up.railway.app` (`/mcp`); override with `ORCHESTRAI_API_URL` |
+| API and MCP | `https://api.orchestrai.io` (`/mcp`); override with `ORCHESTRAI_API_URL` |
 | Web app (approvals, billing, library) | `https://app.orchestrai.io` |
