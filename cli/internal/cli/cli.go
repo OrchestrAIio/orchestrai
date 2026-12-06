@@ -112,6 +112,7 @@ func commands() []command {
 		{"check", "Scan this repository locally for infra & secret readiness issues (offline, free)", (*App).cmdCheck},
 		{"audit", "Show read-only cloud cost savings and security audit findings", (*App).cmdAudit},
 		{"pulse", "Show the Founder Daily Pulse briefing and top actions", (*App).cmdPulse},
+		{"launch", "Manage Launch Studio demo cuts & launch packs (list|create|export)", (*App).cmdLaunch},
 		{"workflows", "List and run OrchestrAI automations (list|run)", (*App).cmdWorkflows},
 		{"ask", "Ask the team's OrchestrAI agent and stream the reply", (*App).cmdAsk},
 		{"steer", "Send live mid-run guidance to a running coding task", (*App).cmdSteer},
