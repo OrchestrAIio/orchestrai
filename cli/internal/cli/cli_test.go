@@ -484,6 +484,43 @@ func TestAskStreamsReply(t *testing.T) {
 	}
 }
 
+func TestAskJSONAndFileAttachments(t *testing.T) {
+	fb := newFakeBackend(t)
+	repo := setupRepo(t)
+	app := newTestApp(t, fb, repo)
+	app.login(t)
+	app.run(t, "init", "--project", "p1")
+
+	if code := app.run(t, "ask", "--json", "-f", "src/main.go", "review this file"); code != 0 {
+		t.Fatalf("ask --json -f: %d %s %s", code, app.out, app.errOut)
+	}
+	if app.errOut.Len() != 0 {
+		t.Fatalf("expected silent stderr with --json, got %q", app.errOut.String())
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(app.out.Bytes(), &payload); err != nil {
+		t.Fatalf("invalid json output %q: %v", app.out.String(), err)
+	}
+	if payload["reply"] != "Hello team!" || payload["outcome"] != "done" || payload["conversation_id"] == "" {
+		t.Fatalf("unexpected json payload: %#v", payload)
+	}
+	if len(fb.messages) < 1 || !strings.Contains(fb.messages[0]["content"], `<attached_file path="src/main.go">`) || !strings.Contains(fb.messages[0]["content"], "package main") {
+		t.Fatalf("attached file missing from user message: %#v", fb.messages)
+	}
+
+	// Oversized file and directory paths are rejected with usage exit code.
+	if code := app.run(t, "ask", "--file", "src", "check dir"); code != ExitUsage {
+		t.Fatalf("expected ExitUsage for directory --file, got %d", code)
+	}
+	bigFile := filepath.Join(repo, "big.txt")
+	if err := os.WriteFile(bigFile, make([]byte, maxAskAttachFileBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := app.run(t, "ask", "--file", "big.txt", "check big"); code != ExitUsage {
+		t.Fatalf("expected ExitUsage for oversized --file, got %d", code)
+	}
+}
+
 func TestHelpAndUsage(t *testing.T) {
 	fb := newFakeBackend(t)
 	app := newTestApp(t, fb, t.TempDir())

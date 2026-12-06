@@ -8,11 +8,68 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/coder/websocket"
 )
+
+const (
+	maxAskAttachFiles     = 5
+	maxAskAttachFileBytes = 128 * 1024
+)
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	v = strings.TrimSpace(v)
+	if v != "" {
+		*s = append(*s, v)
+	}
+	return nil
+}
+
+func (a *App) buildAskPromptWithFiles(question string, files []string) (string, error) {
+	if len(files) == 0 {
+		return question, nil
+	}
+	if len(files) > maxAskAttachFiles {
+		return "", usagef("at most %d --file attachments are supported per ask", maxAskAttachFiles)
+	}
+	var b strings.Builder
+	b.WriteString(question)
+	for _, raw := range files {
+		p := raw
+		if !filepath.IsAbs(p) && a.Dir != "" {
+			p = filepath.Join(a.Dir, p)
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			return "", fmt.Errorf("read --file %q: %w", raw, err)
+		}
+		if info.IsDir() {
+			return "", usagef("--file %q is a directory; pass a file path", raw)
+		}
+		if info.Size() > maxAskAttachFileBytes {
+			return "", usagef("--file %q is %d bytes (limit %d bytes)", raw, info.Size(), maxAskAttachFileBytes)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return "", fmt.Errorf("read --file %q: %w", raw, err)
+		}
+		b.WriteString("\n\n<attached_file path=\"")
+		b.WriteString(filepath.ToSlash(raw))
+		b.WriteString("\">\n")
+		b.Write(data)
+		if len(data) > 0 && data[len(data)-1] != '\n' {
+			b.WriteByte('\n')
+		}
+		b.WriteString("</attached_file>")
+	}
+	return b.String(), nil
+}
 
 // wsMessage is backend-go's WebSocketMessage envelope.
 type wsMessage struct {
@@ -62,11 +119,15 @@ func wsURLFor(apiURL string) (string, error) {
 }
 
 func (a *App) cmdAsk(ctx context.Context, args []string) error {
-	fs := a.flags("ask", `"<question>" [--conversation <id>] [flags]`)
+	fs := a.flags("ask", `"<question>" [--conversation <id>] [--file <path>...] [--json] [flags]`)
 	conv := fs.String("conversation", "", "continue this conversation (default: start a new one)")
 	timeout := fs.Duration("timeout", 10*time.Minute, "give up waiting for the reply after this long")
 	projectFlag := fs.String("project", "", "team space id")
 	apiFlag := fs.String("api-url", "", "API base URL")
+	jsonOut := fs.Bool("json", false, "emit a single JSON object instead of streaming tokens")
+	var files stringSliceFlag
+	fs.Var(&files, "file", "attach a local file as context (repeatable, max 5 files, 128 KB each)")
+	fs.Var(&files, "f", "shorthand for --file")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -80,6 +141,10 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 	}
 	if question == "" {
 		return usagef(`ask needs a question, e.g. %s ask "why is the deploy failing?"`, a.Prog)
+	}
+	prompt, err := a.buildAskPromptWithFiles(question, files)
+	if err != nil {
+		return err
 	}
 	s, err := a.projectSession(*apiFlag, *projectFlag)
 	if err != nil {
@@ -138,24 +203,43 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 			history = history[len(history)-20:]
 		}
 	}
-	if _, err := s.client.AddMessage(ctx, s.projectID, conversationID, "user", question); err != nil {
+	if _, err := s.client.AddMessage(ctx, s.projectID, conversationID, "user", prompt); err != nil && !*jsonOut {
 		fmt.Fprintf(a.Stderr, "Warning: could not save your message to the conversation (%v)\n", err)
 	}
-	if err := s.client.SendChat(ctx, s.projectID, conversationID, question, history); err != nil {
+	if err := s.client.SendChat(ctx, s.projectID, conversationID, prompt, history); err != nil {
 		return err
 	}
 
-	reply, outcome, err := a.streamReply(ctx, conn, conversationID)
+	reply, outcome, err := a.streamReply(ctx, conn, conversationID, *jsonOut)
 	if reply != "" {
-		if !strings.HasSuffix(reply, "\n") {
+		if !*jsonOut && !strings.HasSuffix(reply, "\n") {
 			fmt.Fprintln(a.Stdout)
 		}
 		// Persist the assistant turn like the web chat does (best effort).
 		saveCtx, saveCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		if _, serr := s.client.AddMessage(saveCtx, s.projectID, conversationID, "assistant", reply); serr != nil {
+		if _, serr := s.client.AddMessage(saveCtx, s.projectID, conversationID, "assistant", reply); serr != nil && !*jsonOut {
 			fmt.Fprintf(a.Stderr, "Warning: could not save the reply to the conversation (%v)\n", serr)
 		}
 		saveCancel()
+	}
+	if *jsonOut {
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return &exitError{code: ExitAPI, err: fmt.Errorf("no complete reply within %s; the agent may still be working — see %s", *timeout, s.appURL)}
+			}
+			return err
+		}
+		if perr := a.printJSON(map[string]any{
+			"conversation_id": conversationID,
+			"reply":           reply,
+			"outcome":         outcome,
+		}); perr != nil {
+			return perr
+		}
+		if outcome == "failed" {
+			return silentExit(ExitRemoteRun)
+		}
+		return nil
 	}
 	fmt.Fprintf(a.Stderr, "\nConversation %s — continue with `%s ask --conversation %s \"…\"`\n", conversationID, a.Prog, conversationID)
 	if err != nil {
@@ -175,8 +259,9 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 
 // streamReply prints tokens for the conversation (and runs it spawns)
 // until the reply finishes. outcome is "done", "clarification",
-// "approval" or "failed".
-func (a *App) streamReply(ctx context.Context, conn *websocket.Conn, conversationID string) (string, string, error) {
+// "approval" or "failed". When quiet is true (--json), stdout/stderr
+// streaming output is suppressed and only the accumulated reply is returned.
+func (a *App) streamReply(ctx context.Context, conn *websocket.Conn, conversationID string, quiet bool) (string, string, error) {
 	known := map[string]bool{conversationID: true}
 	var reply strings.Builder
 	for {
@@ -210,7 +295,9 @@ func (a *App) streamReply(ctx context.Context, conn *websocket.Conn, conversatio
 			}
 			if delta != "" {
 				reply.WriteString(delta)
-				fmt.Fprint(a.Stdout, delta)
+				if !quiet {
+					fmt.Fprint(a.Stdout, delta)
+				}
 			}
 			fin := td.Tokens.FinishReason
 			if fin == "" {
@@ -237,12 +324,16 @@ func (a *App) streamReply(ctx context.Context, conn *websocket.Conn, conversatio
 					continue
 				}
 				known[runID] = true
-				fmt.Fprintf(a.Stderr, "[agent started run %s]\n", runID)
+				if !quiet {
+					fmt.Fprintf(a.Stderr, "[agent started run %s]\n", runID)
+				}
 			}
 			status := strings.ToLower(sd.Status)
 			switch status {
 			case "clarification":
-				a.printClarification(sd)
+				if !quiet {
+					a.printClarification(sd)
+				}
 				return reply.String(), "clarification", nil
 			case "pending_confirmation", "awaiting_approval", "approval_required", "waiting_approval":
 				return reply.String(), "approval", nil
@@ -251,7 +342,7 @@ func (a *App) streamReply(ctx context.Context, conn *websocket.Conn, conversatio
 				if msgText == "" {
 					msgText = sd.Message
 				}
-				if msgText != "" {
+				if msgText != "" && !quiet {
 					fmt.Fprintf(a.Stderr, "\nThe agent run %s: %s\n", status, msgText)
 				}
 				return reply.String(), "failed", nil
