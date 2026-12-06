@@ -138,11 +138,11 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 			history = history[len(history)-20:]
 		}
 	}
-	if err := s.client.SendChat(ctx, s.projectID, conversationID, question, history); err != nil {
-		return err
-	}
 	if _, err := s.client.AddMessage(ctx, s.projectID, conversationID, "user", question); err != nil {
 		fmt.Fprintf(a.Stderr, "Warning: could not save your message to the conversation (%v)\n", err)
+	}
+	if err := s.client.SendChat(ctx, s.projectID, conversationID, question, history); err != nil {
+		return err
 	}
 
 	reply, outcome, err := a.streamReply(ctx, conn, conversationID)
