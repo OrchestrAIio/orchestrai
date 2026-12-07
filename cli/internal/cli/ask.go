@@ -101,8 +101,18 @@ type statusData struct {
 
 // wsURLFor derives ws(s)://host/ws from the API URL.
 func wsURLFor(apiURL string) (string, error) {
-	if v := os.Getenv(EnvWSURL); v != "" {
-		return strings.TrimRight(v, "/"), nil
+	if v := strings.TrimSpace(os.Getenv(EnvWSURL)); v != "" {
+		u, err := url.Parse(v)
+		if err != nil || u.Host == "" {
+			return "", fmt.Errorf("invalid %s: %q", EnvWSURL, v)
+		}
+		host := strings.ToLower(u.Hostname())
+		isLoopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+		if u.Scheme != "wss" && !(u.Scheme == "ws" && isLoopback) {
+			return "", fmt.Errorf("%s must use wss:// (ws:// allowed only for localhost)", EnvWSURL)
+		}
+		u.Path = strings.TrimRight(u.Path, "/")
+		return u.String(), nil
 	}
 	u, err := url.Parse(apiURL)
 	if err != nil {
@@ -162,7 +172,14 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	q := url.Values{"project_id": {s.projectID}, "ticket": {ticket}}
+	wsParsed, err := url.Parse(base)
+	if err != nil {
+		return err
+	}
+	q := wsParsed.Query()
+	q.Set("project_id", s.projectID)
+	q.Set("ticket", ticket)
+	wsParsed.RawQuery = q.Encode()
 	dialOpts := &websocket.DialOptions{}
 	if a.HTTP != nil {
 		// The stream is long-lived: keep the transport, drop the timeout.
@@ -170,7 +187,7 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 		hc.Timeout = 0
 		dialOpts.HTTPClient = &hc
 	}
-	conn, _, err := websocket.Dial(ctx, base+"?"+q.Encode(), dialOpts)
+	conn, _, err := websocket.Dial(ctx, wsParsed.String(), dialOpts)
 	if err != nil {
 		return fmt.Errorf("connect to the live stream: %w", err)
 	}

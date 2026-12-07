@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -409,8 +410,15 @@ var editorSchemes = map[string]bool{"vscode": true, "vscode-insiders": true, "cu
 
 // openBrowser opens http(s) URLs and editor deep links with the OS handler.
 func openBrowser(u string) error {
-	scheme, _, ok := strings.Cut(u, "://")
-	if !ok || (scheme != "http" && scheme != "https" && !editorSchemes[scheme]) {
+	if strings.ContainsAny(u, " \t\r\n\"'`|&;<>,") {
+		return fmt.Errorf("refusing to open malformed URL %q", u)
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("refusing to open %q", u)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" && !editorSchemes[scheme] {
 		return fmt.Errorf("refusing to open %q", u)
 	}
 	var cmd *exec.Cmd
@@ -418,7 +426,7 @@ func openBrowser(u string) error {
 	case "darwin":
 		cmd = exec.Command("open", u)
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+		cmd = exec.Command("cmd", "/c", "start", "", u)
 	default:
 		opener := "xdg-open"
 		if _, err := exec.LookPath("wslview"); err == nil {

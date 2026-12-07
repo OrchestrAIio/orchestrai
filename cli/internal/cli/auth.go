@@ -59,8 +59,14 @@ func (a *App) deviceLogin(ctx context.Context, u, deviceName string, noBrowser b
 	if link == "" {
 		link = start.VerificationURI
 	}
+	safeLoginLink := false
+	if parsed, perr := url.Parse(link); perr == nil && parsed.Host != "" {
+		host := strings.ToLower(parsed.Hostname())
+		isLoopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+		safeLoginLink = parsed.Scheme == "https" || (parsed.Scheme == "http" && isLoopback)
+	}
 	fmt.Fprintf(a.Stderr, "To sign in, open this link and confirm the code %s:\n\n  %s\n\n", start.UserCode, link)
-	if !noBrowser && a.OpenURL != nil {
+	if !noBrowser && safeLoginLink && a.OpenURL != nil {
 		if err := a.OpenURL(link); err == nil {
 			fmt.Fprintln(a.Stderr, "Opened your browser. Waiting for approval…")
 		} else {
