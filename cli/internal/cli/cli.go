@@ -426,7 +426,8 @@ func openBrowser(u string) error {
 	case "darwin":
 		cmd = exec.Command("open", u)
 	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", "", u)
+		// rundll32 avoids cmd.exe metacharacter (&, |, ^, %) injection in URLs.
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
 	default:
 		opener := "xdg-open"
 		if _, err := exec.LookPath("wslview"); err == nil {

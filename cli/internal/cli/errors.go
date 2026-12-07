@@ -82,7 +82,9 @@ func exitCode(err error) int {
 		return ExitInterrupted
 	case errors.As(err, &le):
 		return ExitLimit
-	case errors.Is(err, creds.ErrNotLoggedIn):
+	case errors.Is(err, creds.ErrNotLoggedIn),
+		errors.Is(err, api.ErrExpiredToken),
+		errors.Is(err, api.ErrAccessDenied):
 		return ExitAuth
 	case errors.As(err, &ae):
 		if ae.Status == http.StatusUnauthorized || ae.Status == http.StatusForbidden {

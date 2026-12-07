@@ -189,7 +189,12 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 	}
 	conn, _, err := websocket.Dial(ctx, wsParsed.String(), dialOpts)
 	if err != nil {
-		return fmt.Errorf("connect to the live stream: %w", err)
+		// Redact the single-use ticket query parameter from any dial error output.
+		msg := err.Error()
+		if ticket != "" {
+			msg = strings.ReplaceAll(msg, ticket, "[REDACTED]")
+		}
+		return fmt.Errorf("connect to the live stream: %s", msg)
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(4 << 20)
@@ -228,7 +233,7 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 	}
 
 	reply, outcome, err := a.streamReply(ctx, conn, conversationID, *jsonOut)
-	if reply != "" {
+	if reply != "" && !errors.Is(err, context.Canceled) {
 		if !*jsonOut && !strings.HasSuffix(reply, "\n") {
 			fmt.Fprintln(a.Stdout)
 		}

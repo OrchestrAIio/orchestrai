@@ -9,8 +9,15 @@ export interface Logger {
   debug(message: string): void;
 }
 
+function redactSecrets(text: string): string {
+  return text
+    .replace(/\bork_[A-Za-z0-9_-]{8,}\b/g, 'ork_[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/([?&](?:ticket|token|api_key)=)[^&\s]+/gi, '$1[REDACTED]');
+}
+
 export function createLogger(debugEnabled: boolean, sink: (line: string) => void = defaultSink): Logger {
-  const write = (level: string, message: string) => sink(`[orchestrai-acp] ${level} ${message}`);
+  const write = (level: string, message: string) => sink(`[orchestrai-acp] ${level} ${redactSecrets(message)}`);
   return {
     info: (m) => write('info', m),
     warn: (m) => write('warn', m),
@@ -33,6 +40,6 @@ export const silentLogger: Logger = {
 };
 
 export function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  return String(err);
+  const raw = err instanceof Error ? err.message : String(err);
+  return redactSecrets(raw);
 }

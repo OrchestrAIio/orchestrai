@@ -35,7 +35,8 @@ export interface WebSocketLike {
 
 export type WebSocketFactory = (url: string, headers: Record<string, string>) => WebSocketLike;
 
-const defaultFactory: WebSocketFactory = (url, headers) => new WebSocket(url, { headers, handshakeTimeout: 15_000 });
+const defaultFactory: WebSocketFactory = (url, headers) =>
+  new WebSocket(url, { headers, handshakeTimeout: 15_000, maxPayload: 4 * 1024 * 1024 });
 
 const HEARTBEAT_MS = 25_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -148,6 +149,11 @@ export class ProjectStream {
       if (this.socket === socket) this.socket = null;
       if (wasConnected) for (const l of this.stateListeners) l(false);
       if (this.closed) return;
+      if (code === 4401 || code === 4403) {
+        this.closed = true;
+        this.log.warn(`ws rejected (${code}) for project ${this.projectId}; stopping reconnects`);
+        return;
+      }
       this.log.debug(`ws closed (${code}) for project ${this.projectId}; reconnecting`);
       this.scheduleReconnect();
     });
@@ -160,6 +166,12 @@ export class ProjectStream {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect().catch((err) => {
+        const status = (err as { status?: number } | null)?.status;
+        if (status === 401 || status === 403) {
+          this.closed = true;
+          this.log.warn(`ws auth rejected (${status}) for project ${this.projectId}; stopping reconnects`);
+          return;
+        }
         this.log.warn(`ws reconnect failed for project ${this.projectId}: ${errorMessage(err)}`);
         this.scheduleReconnect();
       });

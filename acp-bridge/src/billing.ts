@@ -20,13 +20,16 @@ const SURFACE = 'live_acp';
 
 function absolutize(webUrl: string, raw: unknown, fallbackPath: string, extra: Record<string, string>): string {
   const base = `${webUrl}/`;
+  const baseOrigin = new URL(base).origin;
   let url: URL;
   try {
     url = typeof raw === 'string' && raw.trim() ? new URL(raw.trim(), base) : new URL(fallbackPath, base);
   } catch {
     url = new URL(fallbackPath, base);
   }
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') url = new URL(fallbackPath, base);
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.origin !== baseOrigin) {
+    url = new URL(fallbackPath, base);
+  }
   for (const [k, v] of Object.entries(extra)) {
     if (!url.searchParams.has(k)) url.searchParams.set(k, v);
   }

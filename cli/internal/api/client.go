@@ -56,19 +56,27 @@ func NormalizeURL(u string) string {
 	return strings.TrimRight(strings.TrimSpace(u), "/")
 }
 
-// ValidateBaseURL checks that u is an absolute http(s) URL.
+// ValidateBaseURL checks that u is an absolute https URL (or http for loopback only).
 func ValidateBaseURL(u string) error {
 	parsed, err := url.Parse(u)
 	if err != nil {
 		return fmt.Errorf("invalid API URL %q: %w", u, err)
 	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return fmt.Errorf("invalid API URL %q: scheme must be http or https", u)
-	}
 	if parsed.Host == "" {
 		return fmt.Errorf("invalid API URL %q: missing host", u)
 	}
-	return nil
+	switch parsed.Scheme {
+	case "https":
+		return nil
+	case "http":
+		h := strings.ToLower(parsed.Hostname())
+		if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+			return nil
+		}
+		return fmt.Errorf("invalid API URL %q: non-loopback API URLs must use https", u)
+	default:
+		return fmt.Errorf("invalid API URL %q: scheme must be https (or http for localhost)", u)
+	}
 }
 
 // APIError is any non-2xx response that is not a plan-limit denial.
