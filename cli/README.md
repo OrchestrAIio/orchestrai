@@ -78,6 +78,8 @@ and any context it reads to its own provider. Provider quotas still apply.
 ```sh
 orchestrai ask --local codex --list-models
 orchestrai ask --local codex --effort medium "Review the latest diff"
+orchestrai ask --local claude --list-models
+orchestrai ask --local claude --model sonnet --effort high "Review the supplied design"
 orchestrai ask --local agy --list-models
 orchestrai ask --local agy --model gemini-4-neon-high "Review the latest diff"
 ```
@@ -85,7 +87,7 @@ orchestrai ask --local agy --model gemini-4-neon-high "Review the latest diff"
 Codex defaults to GPT-6.3 Astra Medium in a read-only sandbox. Antigravity
 defaults to Gemini Neon Medium in sandboxed plan mode. Its model IDs include
 the effort suffix. An explicit `--effort` selects the corresponding variant
-from `agy models`. Both clients accept `--file` and `--json`. A local question
+from `agy models`. Claude Code uses your signed-in Claude subscription and defaults to Sonnet Medium. Its aliases (sonnet, opus and haiku) resolve in the installed client. Account availability and effort limits can vary. It receives the prompt and any supplied file in print mode with tools, custom commands and session persistence disabled. All three clients accept `--file` and `--json`. A local question
 starts a fresh session. The CLI skips hosted chat history and never retries
 a failed local question against OrchestrAI.
 
@@ -111,7 +113,7 @@ only read scopes prevents the client from starting hosted work.
 
 ### Run workflow agents on a personal subscription
 
-Sign in to the native Codex or Antigravity CLI on a trusted machine. Use
+Sign in to the native Codex, Antigravity or Claude Code CLI on a trusted machine. Use
 your own account for your own automations. The runner uses the installed
 clients and leaves their login credentials on that machine.
 
@@ -124,7 +126,7 @@ orchestrai runner start --project <project-id>
 1. Leave the process running. Open the project's **Automations** page and
    select **Workflows** or **Scheduled**. Expand **Personal runner**.
 2. Select the automation and match the full device ID printed in your
-   terminal. Choose **Codex**, **Antigravity**, or **Automatic**. Pick from
+   terminal. Choose **Codex**, **Antigravity**, **Claude Code**, or **Automatic**. Pick from
    the models and efforts reported by your device and save routing.
 3. Run the workflow from the dashboard or another terminal. Check the
    pairing with `orchestrai runner status --project <project-id>`.
@@ -134,15 +136,37 @@ Choose **Project default** to cover your workflow runs and schedules in a
 project, including new automations. Individual choices take precedence.
 Choose **Use project default** on an automation to remove its override.
 
-For several projects, start a runner process for each project under the
+For a one-time copy to several projects, start a runner process for each project under the
 same CLI login. From **Personal runner**, check the list of project names
 and device IDs, then select **Set defaults**. This copies the selected
 settings to the listed projects you own in this workspace. A project
 must have one unambiguous online device for that login. Projects added
 later need their own setup. Other users keep their own settings.
 
-Workflows send agent prompts
-and upstream context to the runner. Schedules send their prompt. The
+### Set your default across one organization
+
+Open **Settings → AI providers**. Copy the command shown there and run it
+on a trusted computer with the same OrchestrAI account.
+
+```sh
+orchestrai runner start --organization <organization-id>
+```
+
+Match the printed device ID, select clients, models, effort and fallback,
+and save your organization default in the dashboard. The process checks
+for new projects every minute. It needs access to list projects and run
+agent steps. Organization rules still apply. Your default belongs to your
+membership alone. Leaving the organization removes it.
+
+An explicit workflow or schedule setting wins over a project setting,
+which wins over your organization default. **OrchestrAI hosted** on a project
+opts it out. Use **Use organization default** to restore inheritance.
+Existing project overrides stay in place. To remove your organization
+default, select hosted in AI providers and save. Check the routes in
+`orchestrai runner status --project <project-id>`. Keep any separate project
+runner online while an override still uses its device.
+
+Workflows send agent prompts and upstream context to the runner. Schedules send their prompt. The
 runner invokes one native client per task in a temporary directory and
 returns the answer to OrchestrAI. It does not edit your checkout. Provide
 code as workflow input when requesting a review or a proposed patch.
@@ -152,8 +176,7 @@ webhooks continue through the normal workflow engine. Hosted work can
 still consume credits. Project restrictions can prevent personal routing.
 
 Automatic mode prefers Antigravity for review and research agents and
-Codex for other agents. On quota exhaustion it tries the other configured
-client. For a single preferred client, select **Switch local client on
+Codex for other agents. On quota exhaustion it tries the remaining selected clients in order. Choose Claude Code directly to use it first. For a single preferred client, select **Switch local client on
 quota** to enable that behavior. Otherwise quota errors wait five minutes
 between attempts until the deadline. **Use hosted if offline at dispatch**
 opts into billed execution when the device has missed 45 seconds of

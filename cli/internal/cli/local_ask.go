@@ -28,7 +28,7 @@ func (a *App) localEnvironment() []string {
 		return localEnv()
 	}
 	var env []string
-	for _, k := range []string{"HOME", "USER", "PATH", "TMPDIR", "TMP", "TEMP", "LANG", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CODEX_HOME", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"} {
+	for _, k := range []string{"HOME", "USER", "PATH", "TMPDIR", "TMP", "TEMP", "LANG", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"} {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
 		}
@@ -44,8 +44,10 @@ func (a *App) localModels(ctx context.Context, provider string) ([]localChoice, 
 		cmd = exec.CommandContext(ctx, "codex", "debug", "models")
 	case "agy":
 		cmd = exec.CommandContext(ctx, "agy", "models")
+	case "claude":
+		return a.claudeModels(ctx)
 	default:
-		return nil, usagef("--local requires codex or agy")
+		return nil, usagef("--local requires codex, agy or claude")
 	}
 	cmd.Dir = a.Dir
 	cmd.Env = a.localEnvironment()
@@ -121,6 +123,13 @@ func (a *App) askLocal(ctx context.Context, provider, model, effort, prompt stri
 		if effort == "" {
 			effort = "medium"
 		}
+	} else if provider == "claude" {
+		if model == "" {
+			model = "sonnet"
+		}
+		if effort == "" {
+			effort = "medium"
+		}
 	} else {
 		if model == "" {
 			model = "gemini-4-neon-medium"
@@ -144,6 +153,9 @@ func (a *App) askLocal(ctx context.Context, provider, model, effort, prompt stri
 			cmd.Args = append(cmd.Args[:len(cmd.Args)-1], "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apps", "--disable", "multi_agent", "-")
 		}
 		cmd.Stdin = strings.NewReader(prompt)
+	case "claude":
+		cmd = exec.CommandContext(ctx, "claude", "-p", "--output-format", "json", "--safe-mode", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands", "--permission-mode", "dontAsk", "--model", model, "--effort", effort)
+		cmd.Stdin = strings.NewReader(prompt)
 	case "agy":
 		permission := "request-review"
 		if a.runnerTask {
@@ -158,12 +170,15 @@ func (a *App) askLocal(ctx context.Context, provider, model, effort, prompt stri
 		}
 		cmd.Stdin = strings.NewReader(string(data) + "\n")
 	default:
-		return usagef("--local requires codex or agy")
+		return usagef("--local requires codex, agy or claude")
 	}
 	cmd.Dir = a.Dir
 	cmd.Stderr = a.Stderr
 	cmd.WaitDelay = 3 * time.Second
 	cmd.Env = a.localEnvironment()
+	if provider == "claude" {
+		cmd.Env = a.claudeEnvironment()
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -197,10 +212,26 @@ func (a *App) askLocal(ctx context.Context, provider, model, effort, prompt stri
 }
 
 func localReply(r io.Reader, provider string) (string, error) {
-	if provider == "codex" {
+	if provider == "codex" || provider == "claude" {
 		data, err := io.ReadAll(io.LimitReader(r, maxAskReplyBytes+1))
 		if len(data) > maxAskReplyBytes {
-			return "", errors.New("codex reply too large")
+			return "", errors.New(provider + " reply too large")
+		}
+		if provider == "claude" && err == nil {
+			var result struct {
+				Failed bool   `json:"is_error"`
+				Result string `json:"result"`
+			}
+			if json.Unmarshal(data, &result) != nil {
+				return "", errors.New("invalid Claude Code response")
+			}
+			if result.Failed {
+				if quotaError(result.Result) {
+					return "", errors.New("Claude Code quota exceeded")
+				}
+				return "", errors.New("Claude Code request failed")
+			}
+			return result.Result, nil
 		}
 		return string(data), err
 	}
@@ -244,4 +275,28 @@ func localEnv() []string {
 		env = append(env, v)
 	}
 	return env
+}
+
+// Keep billing and authentication inside the installed Claude Code client.
+// Use the same environment for discovery and execution, even for local asks.
+func (a *App) claudeEnvironment() []string {
+	worker := *a
+	worker.runnerTask = true
+	return worker.localEnvironment()
+}
+func (a *App) claudeModels(ctx context.Context) ([]localChoice, error) {
+	cmd := exec.CommandContext(ctx, "claude", "auth", "status", "--json")
+	cmd.Dir = a.Dir
+	cmd.Env = a.claudeEnvironment()
+	data, err := cmd.Output()
+	var auth struct {
+		LoggedIn                                  bool
+		AuthMethod, APIProvider, SubscriptionType string
+	}
+	if err != nil || json.Unmarshal(data, &auth) != nil || !auth.LoggedIn || auth.AuthMethod != "claude.ai" || auth.APIProvider != "firstParty" || auth.SubscriptionType == "" {
+		return nil, errors.New("Claude Code subscription unavailable, check claude auth status")
+	}
+	// Claude Code exposes model aliases, not an account model-list command.
+	levels := []string{"low", "medium", "high", "xhigh", "max"}
+	return []localChoice{{"sonnet", levels}, {"opus", levels}, {"haiku", levels}}, nil
 }

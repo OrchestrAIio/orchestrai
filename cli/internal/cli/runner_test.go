@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OrchestrAIio/orchestrai/cli/internal/creds"
 )
@@ -89,5 +91,79 @@ func TestRunnerOnce(t *testing.T) {
 			}
 			first = secret
 		}
+	}
+}
+
+func TestOrganizationRunnerUsesClaude(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fixture")
+	}
+	app := newTestApp(t, newFakeBackend(t), setupRepo(t))
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("ANTHROPIC_API_KEY", "never-send")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "never-send")
+	t.Setenv(creds.EnvAPIKey, testKey)
+	script := `#!/bin/sh
+set -e
+test -z "$ANTHROPIC_API_KEY$ANTHROPIC_AUTH_TOKEN$ORCHESTRAI_API_KEY"
+if test "$1" = auth; then
+ echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}'
+ exit
+fi
+case "$*" in *"--safe-mode --tools  --strict-mcp-config --no-session-persistence"*"--model sonnet --effort high"*) ;; *) exit 3;; esac
+input=$(/bin/cat)
+test "$input" = "review it"
+echo '{"is_error":false,"result":"reviewed"}'
+`
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if app.run(t, "ask", "--local", "claude", "--effort", "high", "review it") != 0 || strings.TrimSpace(app.out.String()) != "reviewed" {
+		t.Fatal(app.errOut)
+	}
+	if app.run(t, "ask", "--local", "claude", "--effort", "invalid", "review it") != ExitUsage {
+		t.Fatal("invalid effort accepted")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	app.Sleep = func(ctx context.Context, d time.Duration) error { <-ctx.Done(); return ctx.Err() }
+	finished := make(chan bool, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/projects":
+			if r.Header.Get("X-Organization-Id") != "org1" {
+				t.Error("missing scope")
+			}
+			fmt.Fprint(w, `{"projects":[{"id":"p1","organization_id":"org1"},{"id":"other","organization_id":"org2"}]}`)
+		case "/api/v1/projects/p1/workflows/runner/poll":
+			var req struct {
+				Organization string `json:"organization_id"`
+				Models       map[string][]localChoice
+			}
+			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Organization != "org1" || len(req.Models["claude"]) != 3 {
+				t.Error("missing inventory or org")
+			}
+			fmt.Fprint(w, `{"job":{"id":"id","lease":"lease","prompt":"review it","config":{"mode":"claude","choices":[{"provider":"claude","model":"sonnet","effort":"high"}]}}}`)
+		case "/api/v1/projects/p1/workflows/runner/finish":
+			var result map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&result)
+			finished <- result["provider"] == "claude" && result["answer"] == "reviewed"
+			fmt.Fprint(w, "{}")
+			cancel()
+		default:
+			t.Error("outside org", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv(creds.EnvAPIURL, srv.URL)
+	_ = app.cmdRunner(ctx, []string{"start", "--organization", "org1"})
+	select {
+	case ok := <-finished:
+		if !ok {
+			t.Fatal("Claude task failed")
+		}
+	default:
+		t.Fatal("no result")
 	}
 }

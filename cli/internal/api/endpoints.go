@@ -11,15 +11,24 @@ import (
 
 // Project is the subset of backend-go ProjectSummary the CLI uses.
 type Project struct {
-	ID          string  `json:"id"`
-	Name        string  `json:"name"`
-	Description *string `json:"description,omitempty"`
-	Type        string  `json:"type"`
-	Status      string  `json:"status"`
+	OrganizationID string  `json:"organization_id,omitempty"`
+	ID             string  `json:"id"`
+	Name           string  `json:"name"`
+	Description    *string `json:"description,omitempty"`
+	Type           string  `json:"type"`
+	Status         string  `json:"status"`
 }
 
 // ListProjects pages through GET /api/v1/projects ({projects,total,page,page_size}).
 func (c *Client) ListProjects(ctx context.Context) ([]Project, error) {
+	return c.ListOrganizationProjects(ctx, "")
+}
+
+func (c *Client) ListOrganizationProjects(ctx context.Context, org string) ([]Project, error) {
+	headers := map[string]string{}
+	if org != "" {
+		headers["X-Organization-Id"] = org
+	}
 	var all []Project
 	for page := 1; page <= 50; page++ {
 		var out struct {
@@ -28,7 +37,7 @@ func (c *Client) ListProjects(ctx context.Context) ([]Project, error) {
 			PageSize int       `json:"page_size"`
 		}
 		q := url.Values{"page": {strconv.Itoa(page)}, "page_size": {"100"}}
-		if err := c.JSON(ctx, Request{Method: http.MethodGet, Path: "/api/v1/projects", Query: q}, &out); err != nil {
+		if err := c.JSON(ctx, Request{Method: http.MethodGet, Path: "/api/v1/projects", Headers: headers, Query: q}, &out); err != nil {
 			return nil, err
 		}
 		all = append(all, out.Projects...)

@@ -102,7 +102,7 @@ type command struct {
 
 func commands() []command {
 	return []command{
-		{"runner", "Run workflow agents with your local Codex or Antigravity subscription", (*App).cmdRunner},
+		{"runner", "Run workflow agents with your local Codex, Antigravity or Claude Code subscription", (*App).cmdRunner},
 		{"login", "Sign in from this machine (browser device flow)", (*App).cmdLogin},
 		{"logout", "Remove stored credentials and revoke the API key", (*App).cmdLogout},
 		{"whoami", "Show the signed-in account", (*App).cmdWhoami},

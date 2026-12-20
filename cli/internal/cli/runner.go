@@ -74,7 +74,7 @@ func runnerSecret(dir string, s *session) (string, error) {
 
 func (a *App) runnerProviders(ctx context.Context) map[string][]localChoice {
 	models := map[string][]localChoice{}
-	for _, name := range []string{"codex", "agy"} {
+	for _, name := range []string{"codex", "agy", "claude"} {
 		check, cancel := context.WithTimeout(ctx, 15*time.Second)
 		choices, err := a.localModels(check, name)
 		cancel()
@@ -91,15 +91,22 @@ func (a *App) cmdRunner(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return usagef("runner start|status|providers")
 	}
-	fs := a.flags("runner", "start|status|providers [--project ID] [--once]")
+	fs := a.flags("runner", "start|status|providers [--project ID | --organization ID] [--once]")
 	apiURL := fs.String("api-url", "", "OrchestrAI API URL")
 	project := fs.String("project", "", "Project ID")
+	org := fs.String("organization", "", "Discover current and future projects in this organization")
 	once := fs.Bool("once", false, "Poll once, process at most one task and exit")
 	if err := parseFlags(fs, args[1:]); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
 		return usagef("unexpected runner arguments")
+	}
+	if *org != "" {
+		if args[0] != "start" || *project != "" || *once || !localModelID.MatchString(*org) {
+			return usagef("use runner start --organization ID without --project or --once")
+		}
+		*project = "organization:" + *org
 	}
 	worker := *a
 	worker.runnerTask = true
@@ -123,23 +130,31 @@ func (a *App) cmdRunner(ctx context.Context, args []string) error {
 	}
 	models := worker.runnerProviders(ctx)
 	if len(models) == 0 {
-		return errors.New("sign in to Codex or Antigravity before starting a runner")
+		return errors.New("sign in to Codex, Antigravity or Claude Code before starting a runner")
 	}
 	r.secret, err = runnerSecret(a.Store.Dir, s)
 	if err != nil {
 		return err
 	}
 	h := sha256.Sum256([]byte(r.secret))
+	if *org != "" {
+		fmt.Fprintf(a.Stderr, "Runner %x for organization %s. Match this device in AI providers. Keep this process running.\n", h[:16], *org)
+		return worker.runOrganization(ctx, r, *org, models)
+	}
 	fmt.Fprintf(a.Stderr, "Runner %x for project %s. Match this device in Automations. Keep this process running.\n", h[:16], s.projectID)
+	return worker.pollProject(ctx, r, models, "", *once)
+}
+
+func (a *App) pollProject(ctx context.Context, r runnerConnection, models map[string][]localChoice, org string, once bool) error {
 	for ctx.Err() == nil {
 		var reply struct{ Job *localJob }
-		err := r.post(ctx, "poll", map[string]any{"models": models}, &reply)
+		err := r.post(ctx, "poll", map[string]any{"models": models, "organization_id": org}, &reply)
 		delay := 10 * time.Second
 		if err == nil && reply.Job != nil {
-			err = worker.processJob(ctx, r, *reply.Job)
+			err = a.processJob(ctx, r, *reply.Job)
 			delay = time.Second
 		}
-		if *once {
+		if once {
 			return err
 		}
 		if err != nil {
@@ -182,7 +197,7 @@ func (b *runnerDiagnostics) Write(data []byte) (int, error) {
 }
 
 func (a *App) processJob(ctx context.Context, r runnerConnection, job localJob) error {
-	if len(job.Config.Choices) < 1 || len(job.Config.Choices) > 2 || job.ID == "" || job.Lease == "" {
+	if len(job.Config.Choices) < 1 || len(job.Config.Choices) > 3 || job.ID == "" || job.Lease == "" {
 		return errors.New("invalid runner job")
 	}
 	dir, err := os.MkdirTemp("", "orchestrai-task-*")
@@ -256,4 +271,71 @@ func (a *App) processJob(ctx context.Context, r runnerConnection, job localJob) 
 	}
 	fmt.Fprintf(a.Stderr, "Task %s via %s: %s\n", job.ID, result["provider"], result["status"])
 	return r.post(ctx, "finish", result, nil)
+}
+
+// Use a different secret for each organization and CLI login. The server
+// still validates each project request, including after a project transfer.
+func (a *App) runOrganization(ctx context.Context, base runnerConnection, org string, models map[string][]localChoice) error {
+	type result struct {
+		id  string
+		err error
+	}
+	finished := make(chan result)
+	active := map[string]context.CancelFunc{}
+	defer func() {
+		for _, cancel := range active {
+			cancel()
+		}
+	}()
+	refresh := time.NewTimer(0)
+	defer refresh.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case done := <-finished:
+			active[done.id]()
+			delete(active, done.id)
+			if done.err != nil && !errors.Is(done.err, context.Canceled) {
+				fmt.Fprintf(a.Stderr, "Project %s runner paused: %v\n", done.id, done.err)
+			}
+		case <-refresh.C:
+			projects, err := base.client.ListOrganizationProjects(ctx, org)
+			refresh.Reset(time.Minute)
+			if err != nil {
+				var apiErr *api.APIError
+				if errors.As(err, &apiErr) && (apiErr.Status == 401 || apiErr.Status == 403) {
+					return err
+				}
+				fmt.Fprintln(a.Stderr, "Project discovery retrying:", err)
+				continue
+			}
+			found := map[string]bool{}
+			for _, p := range projects {
+				if p.OrganizationID != org || !localModelID.MatchString(p.ID) || p.Status == "archived" || p.Status == "deleted" {
+					continue
+				}
+				found[p.ID] = true
+				if active[p.ID] != nil {
+					continue
+				}
+				sub, cancel := context.WithCancel(ctx)
+				active[p.ID] = cancel
+				r := base
+				r.path = "/api/v1/projects/" + api.PathEscape(p.ID) + "/workflows/runner"
+				go func(id string) {
+					err := a.pollProject(sub, r, models, org, false)
+					select {
+					case finished <- result{id, err}:
+					case <-ctx.Done():
+					}
+				}(p.ID)
+			}
+			for id, cancel := range active {
+				if !found[id] {
+					cancel()
+				}
+			}
+		}
+	}
 }

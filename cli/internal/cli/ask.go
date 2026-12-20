@@ -155,7 +155,7 @@ func wsURLFor(apiURL string) (string, error) {
 
 func (a *App) cmdAsk(ctx context.Context, args []string) error {
 	fs := a.flags("ask", `"<question>" [--conversation <id>] [--file <path>...] [--json] [flags]`)
-	local := fs.String("local", "", "use the signed-in codex or agy CLI for a local question")
+	local := fs.String("local", "", "use the signed-in codex, agy or claude CLI for a local question")
 	model := fs.String("model", "", "one-turn hosted catalog ID or local CLI model ID")
 	effort := fs.String("effort", "", "one-turn reasoning effort supported by the selected model")
 	list := fs.Bool("list-models", false, "show available model IDs and supported reasoning efforts")
