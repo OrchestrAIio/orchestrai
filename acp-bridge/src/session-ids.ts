@@ -7,7 +7,7 @@
  *    abandoned editor threads). Once created, the mapping is persisted in
  *    <configDir>/sessions.json so the editor can session/load it after a restart.
  */
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
@@ -70,9 +70,19 @@ export class SessionIndex {
         .forEach((k) => delete file.sessions[k]);
     }
     await fs.mkdir(this.configDir, { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-    await fs.writeFile(tmp, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
-    await fs.rename(tmp, this.filePath);
+    const tmp = `${this.filePath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+    let renamed = false;
+    try {
+      await fs.writeFile(tmp, `${JSON.stringify(file, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+      await fs.chmod(tmp, 0o600);
+      await fs.rename(tmp, this.filePath);
+      renamed = true;
+      await fs.chmod(this.filePath, 0o600);
+    } finally {
+      if (!renamed) {
+        await fs.unlink(tmp).catch(() => undefined);
+      }
+    }
   }
 
   /** Reverse lookup so session/list can return the id the editor already knows. */

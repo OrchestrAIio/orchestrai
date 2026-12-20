@@ -62,11 +62,98 @@ Commit `.orchestrai/config.json` (project id and API URL, no secrets) and
 | `library show <ref> [--content] [--json]` | Shows an item and its files. |
 | `library publish <path> [--scope team\|org\|community] [--kind …] [--name] [--slug] [--version] [--item <id>] [--dry-run]` | Publishes a skill directory (`SKILL.md`), a command / agent / rule / prompt `.md` file, an MCP server `.json`, or a doc URL. The kind is inferred when `--kind` is omitted. |
 | `workflows list` / `workflows run <name\|id> [--input k=v] [--input k:=<json>] [--input-json '{…}'] [--wait]` | Lists and runs OrchestrAI automations in the team space. |
+| `runner providers` / `runner start [--once]` / `runner status` | Discover native models, process personal automation tasks, or inspect device status and routing. |
 | `ask "<question>" [--conversation <id>] [--timeout 10m]` | Sends the question to the team agent and streams the reply. Use `-` to read the question from stdin. |
 | `rooms list` / `rooms open <id> [--editor vscode\|cursor\|windsurf\|vscodium\|browser] [--print]` | Lists live co-coding rooms or opens one in the editor extension or the browser. |
 | `version` | Prints the version. |
 
 Every project-scoped command accepts `--project <id>` and `--api-url <url>`.
+
+### Choosing a model and reasoning effort
+
+Run these commands in the repository you want to ask about. Local mode uses
+the installed client and its signed-in account. The client sends your prompt
+and any context it reads to its own provider. Provider quotas still apply.
+
+```sh
+orchestrai ask --local codex --list-models
+orchestrai ask --local codex --effort medium "Review the latest diff"
+orchestrai ask --local agy --list-models
+orchestrai ask --local agy --model gemini-4-neon-high "Review the latest diff"
+```
+
+Codex defaults to GPT-6.3 Astra Medium in a read-only sandbox. Antigravity
+defaults to Gemini Neon Medium in sandboxed plan mode. Its model IDs include
+the effort suffix. An explicit `--effort` selects the corresponding variant
+from `agy models`. Both clients accept `--file` and `--json`. A local question
+starts a fresh session. The CLI skips hosted chat history and never retries
+a failed local question against OrchestrAI.
+
+For hosted work, sign in and choose a project. Check the project's allowed
+model IDs, credit multipliers and effort levels first.
+
+```sh
+orchestrai ask --list-models
+orchestrai ask --model gpt-6.3-astra --effort medium "Plan the rollout"
+```
+
+Hosted `--effort` requires `--model`. An empty effort list means the serving
+route handles reasoning automatically. Direct provider keys currently use
+their provider settings. The server checks model policy and key routing
+again when the message arrives. Overrides apply to one message. Omit the
+flags to use your saved chat preference or the platform default.
+
+In an MCP client, call `orchestrai_list_models` with `project_id`. Pass
+`model_id` and optionally `effort` to `orchestrai_send_message` to start a
+hosted run. To keep reasoning on your own subscription, use your signed-in
+client with OrchestrAI's read tools and let it answer directly. A key with
+only read scopes prevents the client from starting hosted work.
+
+### Run workflow agents on a personal subscription
+
+Sign in to the native Codex or Antigravity CLI on a trusted machine. Use
+your own account for your own automations. The runner uses the installed
+clients and leaves their login credentials on that machine.
+
+```sh
+orchestrai login
+orchestrai runner providers
+orchestrai runner start --project <project-id>
+```
+
+1. Leave the process running. Open the project's **Automations** page and
+   select **Workflows** or **Scheduled**. Expand **Personal runner**.
+2. Select the automation and match the full device ID printed in your
+   terminal. Choose **Codex**, **Antigravity**, or **Automatic**. Pick from
+   the models and efforts reported by your device and save routing.
+3. Run the workflow from the dashboard or another terminal. Check the
+   pairing with `orchestrai runner status --project <project-id>`.
+   Use `orchestrai workflows run <id> --project <project-id> --wait` to run it.
+
+The choice applies to your executions of that workflow or a schedule you
+created. Other users keep their own settings. Workflows send agent prompts
+and upstream context to the runner. Schedules send their prompt. The
+runner invokes one native client per task in a temporary directory and
+returns the answer to OrchestrAI. It does not edit your checkout. Provide
+code as workflow input when requesting a review or a proposed patch.
+Use trusted workflows and inputs only. Your provider receives the prompt
+and its usage limits apply. Hosted tool steps, approvals, conditions and
+webhooks continue through the normal workflow engine. Hosted work can
+still consume credits. Project restrictions can prevent personal routing.
+
+Automatic mode prefers Antigravity for review and research agents and
+Codex for other agents. On quota exhaustion it tries the other configured
+client. For a single preferred client, select **Switch local client on
+quota** to enable that behavior. Otherwise quota errors wait five minutes
+between attempts until the deadline. **Use hosted if offline at dispatch**
+opts into billed execution when the device has missed 45 seconds of
+heartbeats. A claimed step never switches to hosted mid-task.
+
+Stop the runner with Ctrl+C. Restart it to refresh model availability.
+Use `--once` to check for one task and exit. A lost lease can lead to a
+repeat attempt. Only the current lease can deliver an answer. Select
+**OrchestrAI hosted** and save to disconnect an automation. After rotating
+the CLI key, pair the new device ID.
 
 ### Publishing safety
 

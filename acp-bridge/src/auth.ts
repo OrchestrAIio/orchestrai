@@ -2,6 +2,7 @@ import type { BridgeConfig } from './config.js';
 import { PACKAGE_NAME, PACKAGE_VERSION } from './config.js';
 import { CredentialStore, platformKeychain, type StoredCredential } from './credentials.js';
 import {
+  isAllowedVerificationUrl,
   openBrowser,
   pollDeviceAuthorization,
   startDeviceAuthorization,
@@ -52,7 +53,11 @@ export async function signInWithDeviceFlow(
     sleep: opts.sleep,
   };
   const auth = await startDeviceAuthorization(flowOpts);
-  const opened = (opts.open ?? openBrowser)(auth.verification_uri_complete);
+  const allowedBases = [config.webUrl, config.apiUrl];
+  const opener = opts.open ?? ((u: string) => openBrowser(u, allowedBases));
+  const opened = isAllowedVerificationUrl(auth.verification_uri_complete, allowedBases)
+    ? opener(auth.verification_uri_complete)
+    : false;
   hooks.onCode(auth, opened);
   const result = await pollDeviceAuthorization(flowOpts, auth);
   const credential: StoredCredential = {

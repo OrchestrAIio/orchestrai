@@ -46,14 +46,34 @@ func ValidateRelPath(rel string) error {
 		return bad("path is not clean")
 	}
 	for _, seg := range strings.Split(rel, "/") {
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return bad("trailing dot or space in path segment is not allowed")
+		}
 		if unsafeSegmentChars(seg) {
-			return bad("contains ':' or an invisible character")
+			return bad("contains an illegal, control, or invisible character")
+		}
+		if reservedWindowsDevice(seg) {
+			return bad("reserved Windows device name " + seg + " is not allowed")
 		}
 		if protectedSegment(seg) {
 			return bad("writing inside " + seg + " is not allowed")
 		}
 	}
 	return nil
+}
+
+func reservedWindowsDevice(seg string) bool {
+	base := strings.ToUpper(strings.TrimRight(seg, ". "))
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch base {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
 }
 
 // protectedSegment matches .git / .orchestrai in any position, including
@@ -75,15 +95,24 @@ func protectedSegment(seg string) bool {
 	return false
 }
 
-// unsafeSegmentChars reports characters no managed path may contain: ':'
-// (NTFS streams / drive letters) and code points HFS+ ignores in names.
+// unsafeSegmentChars reports characters no managed path may contain:
+// ASCII control characters (0x01-0x1F, 0x7F), Windows-illegal characters
+// (<>:"|?*), and code points HFS+/APFS or BiDi renderers ignore in names.
 func unsafeSegmentChars(seg string) bool {
 	for _, r := range seg {
 		switch {
-		case r == ':':
+		case r <= 0x1F || r == 0x7F:
 			return true
-		case r >= 0x200C && r <= 0x200F, r >= 0x202A && r <= 0x202E,
-			r >= 0x206A && r <= 0x206F, r == 0xFEFF:
+		case r == ':' || r == '<' || r == '>' || r == '"' || r == '|' || r == '?' || r == '*':
+			return true
+		case r == 0x00AD,
+			r >= 0x200B && r <= 0x200F,
+			r >= 0x202A && r <= 0x202E,
+			r >= 0x2060 && r <= 0x2064,
+			r >= 0x2066 && r <= 0x206F,
+			r >= 0xFE00 && r <= 0xFE0F,
+			r == 0xFEFF,
+			r >= 0xE0100 && r <= 0xE01EF:
 			return true
 		}
 	}

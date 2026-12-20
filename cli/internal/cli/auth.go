@@ -60,10 +60,18 @@ func (a *App) deviceLogin(ctx context.Context, u, deviceName string, noBrowser b
 		link = start.VerificationURI
 	}
 	safeLoginLink := false
-	if parsed, perr := url.Parse(link); perr == nil && parsed.Host != "" {
+	if parsed, perr := url.Parse(link); perr == nil && parsed.Host != "" && parsed.User == nil {
 		host := strings.ToLower(parsed.Hostname())
 		isLoopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
-		safeLoginLink = parsed.Scheme == "https" || (parsed.Scheme == "http" && isLoopback)
+		schemeOK := parsed.Scheme == "https" || (parsed.Scheme == "http" && isLoopback)
+		hostMatches := false
+		if apiParsed, err := url.Parse(u); err == nil && strings.EqualFold(parsed.Hostname(), apiParsed.Hostname()) {
+			hostMatches = true
+		}
+		if appParsed, err := url.Parse(a.appURL(nil)); err == nil && strings.EqualFold(parsed.Hostname(), appParsed.Hostname()) {
+			hostMatches = true
+		}
+		safeLoginLink = schemeOK && hostMatches
 	}
 	fmt.Fprintf(a.Stderr, "To sign in, open this link and confirm the code %s:\n\n  %s\n\n", start.UserCode, link)
 	if !noBrowser && safeLoginLink && a.OpenURL != nil {
@@ -79,7 +87,7 @@ func (a *App) deviceLogin(ctx context.Context, u, deviceName string, noBrowser b
 	if err != nil {
 		return err
 	}
-	where, err := a.Store.Save(u, res.APIKey, creds.User{ID: res.User.ID, Name: res.User.Name, Email: res.User.Email})
+	where, err := a.Store.SaveWithKeyID(u, res.APIKey, res.KeyID, creds.User{ID: res.User.ID, Name: res.User.Name, Email: res.User.Email})
 	if err != nil {
 		return fmt.Errorf("signed in, but saving credentials failed: %w", err)
 	}
@@ -132,6 +140,7 @@ func (a *App) cmdLogout(ctx context.Context, args []string) error {
 	fs := a.flags("logout", "[flags]")
 	apiFlag := fs.String("api-url", "", "API base URL")
 	keepKey := fs.Bool("keep-key", false, "only forget the key locally; do not revoke it on the server")
+	force := fs.Bool("force", false, "forget local credentials even if the OS keychain is disabled or locked")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -150,18 +159,35 @@ func (a *App) cmdLogout(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := f.Accounts[u]; !ok {
+	acct, ok := f.Accounts[u]
+	if !ok {
 		fmt.Fprintf(a.Stdout, "Not signed in to %s.\n", u)
 		return nil
 	}
 	if !*keepKey {
-		if cr, gerr := a.Store.GetStored(u); gerr == nil {
-			if err := a.newClient(u, cr.APIKey).RevokeAPIKey(ctx, cr.APIKey); err != nil {
-				fmt.Fprintf(a.Stderr, "Warning: could not revoke the API key on the server (%v); revoke it in Settings → API keys.\n", err)
+		cr, gerr := a.Store.GetStored(u)
+		if gerr != nil {
+			if !*force {
+				return fmt.Errorf("cannot revoke API key for %s because stored credentials could not be read (%w); unlock the keychain / unset %s, or re-run with --force to remove only the local record", u, gerr, creds.EnvNoKeyring)
+			}
+			fmt.Fprintf(a.Stderr, "Warning: could not read stored API key (%v); the key was NOT revoked on the server and may remain in the OS keychain — revoke it in Settings → API keys.\n", gerr)
+		} else {
+			client := a.newClient(u, cr.APIKey)
+			var rerr error
+			if cr.KeyID != "" {
+				rerr = client.RevokeAPIKeyByID(ctx, cr.KeyID)
+			} else {
+				rerr = client.RevokeAPIKey(ctx, cr.APIKey)
+			}
+			if rerr != nil {
+				fmt.Fprintf(a.Stderr, "Warning: could not revoke the API key on the server (%v); revoke it in Settings → API keys.\n", rerr)
 			}
 		}
 	}
-	if _, err := a.Store.Delete(u); err != nil {
+	if *force && acct.Storage == "keyring" && a.Store.Keyring == nil {
+		fmt.Fprintf(a.Stderr, "Warning: OS keychain is disabled (%s); removing local metadata only — the API key may still exist in your OS keychain.\n", creds.EnvNoKeyring)
+	}
+	if _, err := a.Store.DeleteForce(u, *force); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.Stdout, "Signed out of %s.\n", u)

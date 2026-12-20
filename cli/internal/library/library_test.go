@@ -1,6 +1,7 @@
 package library
 
 import (
+	"encoding/pem"
 	"errors"
 	"os"
 	"path/filepath"
@@ -79,7 +80,7 @@ func TestPrepareRefusesSecrets(t *testing.T) {
 	cases := map[string]string{
 		"aws.md":     "key AKIA" + "IOSFODNN7EXAMPLF in text\n",
 		"gh.md":      "token: ghp_" + strings.Repeat("a1B2", 9) + "\n",
-		"pem.md":     "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n",
+		"pem.md":     string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: []byte("fake test data")})),
 		"generic.md": "api_key = \"q8Zr2LmP0xV7nT4kW9sB\"\n",
 		"anth.md":    "sk-ant-api03-" + strings.Repeat("Ab9_", 8) + "\n",
 		"url.md":     "postgres://admin:hunter2pass@db.internal/app\n",

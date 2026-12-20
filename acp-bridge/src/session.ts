@@ -44,10 +44,13 @@ import type { ProjectStream, StreamHub, WsEnvelope } from './stream.js';
 export const PROJECT_CONFIG_ID = 'project';
 const NO_PROJECT_VALUE = '__choose__';
 const HISTORY_TURNS = 30;
+const MAX_SEEN_IDS = 5000;
+const MAX_TRANSCRIPT = 200;
+const MAX_RUNS = 200;
 const PERSIST_THROTTLE_MS = 1500;
 const STREAM_CONNECT_TIMEOUT_MS = 15_000;
 const SYNC_DEBOUNCE_MS = 400;
-const SYNC_WINDOW = 25;
+const SYNC_PAGE_LIMIT = 100;
 const MAX_ATTACHMENTS = 5;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
@@ -76,6 +79,7 @@ interface RunState {
 
 interface Turn {
   id: string;
+  abort: AbortController;
   runIds: Set<string>;
   replyText: string;
   replyAcpId: string;
@@ -111,9 +115,11 @@ export class BridgeSession {
   private names = new Map<string, string>();
   private namesLoadedAt = 0;
   private seen = new Set<string>();
-  private knownCount = 0;
   private transcript: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  private prompting = false;
+  private promptAbort: AbortController | null = null;
   private turn: Turn | null = null;
+  private pendingFlush: Promise<void> | null = null;
   private runs = new Map<string, RunState>();
   private foreignReplyId: string | null = null;
   private skipForeignAssistant = 0;
@@ -155,10 +161,9 @@ export class BridgeSession {
     this.conversation = conversation;
     await this.loadNames(true);
     const messages = await this.deps.api.listAllMessages(ref.projectId, ref.conversationId);
-    this.knownCount = messages.length;
     const ctx = this.renderContext();
     for (const msg of messages) {
-      this.seen.add(msg.id);
+      this.markSeen(msg.id);
       this.recordTranscript(msg);
       if (replay) {
         for (const update of messageToUpdates(msg, ctx)) await this.deps.emit(update);
@@ -184,12 +189,32 @@ export class BridgeSession {
 
   dispose(): void {
     this.disposed = true;
+    this.promptAbort?.abort();
     if (this.turn) this.finishTurn('cancelled');
     if (this.syncTimer) clearTimeout(this.syncTimer);
+    this.syncTimer = null;
     this.unsubscribe?.();
     this.unsubscribe = null;
-    if (this.stream && this.projectId) this.deps.hub.release(this.projectId);
+    if (this.stream && this.projectId) this.deps.hub.release(this.projectId, this.stream);
     this.stream = null;
+  }
+
+  async shutdown(timeoutMs = 3000): Promise<void> {
+    this.dispose();
+    const pending = this.pendingFlush;
+    if (!pending) return;
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      await Promise.race([
+        pending.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   configOptions(): SessionConfigOption[] {
@@ -233,18 +258,48 @@ export class BridgeSession {
   // ---------------------------------------------------------------- prompting
 
   async prompt(blocks: ContentBlock[]): Promise<StopReason> {
-    if (this.turn) throw RequestError.invalidRequest(undefined, 'A prompt is already running in this session.');
+    if (this.prompting || this.turn) {
+      throw RequestError.invalidRequest(undefined, 'A prompt is already running in this session.');
+    }
+    this.prompting = true;
+    const promptAbort = new AbortController();
+    this.promptAbort = promptAbort;
+    try {
+      return await this.runPrompt(blocks, promptAbort);
+    } finally {
+      if (this.promptAbort === promptAbort) this.promptAbort = null;
+      this.prompting = false;
+    }
+  }
+
+  private async runPrompt(blocks: ContentBlock[], promptAbort: AbortController): Promise<StopReason> {
     let blocksToSend = blocks;
 
     if (!this.projectId) {
       const chosen = await this.handleProjectPicker(blocks);
+      if (promptAbort.signal.aborted) return 'cancelled';
       if (!chosen) return 'end_turn';
       blocksToSend = chosen;
     }
     const projectId = this.projectId;
     if (!projectId) return 'end_turn';
 
-    const { text: messageText, attachments } = promptToMessage(blocksToSend);
+    const { text: messageText, attachments, attachmentError } = promptToMessage(blocksToSend, {
+      maxAttachments: MAX_ATTACHMENTS,
+      maxAttachmentBytes: MAX_ATTACHMENT_BYTES,
+    });
+    if (attachmentError === 'too_many_attachments') {
+      await this.say(`OrchestrAI accepts at most ${MAX_ATTACHMENTS} attached files per message; remove some and resend.`);
+      return 'end_turn';
+    }
+    if (attachmentError === 'attachments_too_large') {
+      await this.say('Attached context is over the 10 MB limit for one message; attach less and resend.');
+      return 'end_turn';
+    }
+    if (attachmentError === 'invalid_base64') {
+      await this.say('One of the attached files was not valid base64 data; remove it and resend.');
+      return 'end_turn';
+    }
     if (!messageText && attachments.length === 0) {
       await this.say('Send a message for the OrchestrAI agent.');
       return 'end_turn';
@@ -259,7 +314,8 @@ export class BridgeSession {
     }
 
     try {
-      if (!this.conversationId) await this.createConversation(projectId, messageText || 'Editor conversation');
+      if (!this.conversationId) await this.createConversation(projectId, messageText || 'Editor conversation', promptAbort.signal);
+      if (promptAbort.signal.aborted) return 'cancelled';
       if (this.conversation && !this.conversation.can_post) {
         await this.say(
           `You have view access to this conversation, so you can follow it here but not prompt the agent. Ask ${this.conversation.owner_name || 'its owner'} for driver access: ${chatUrl(this.deps.config.webUrl, projectId, this.conversationId ?? '')}`,
@@ -267,38 +323,56 @@ export class BridgeSession {
         return 'end_turn';
       }
       this.attachStream();
-      await this.waitForStream();
+      await this.waitForStream(promptAbort.signal);
+      if (promptAbort.signal.aborted) return 'cancelled';
     } catch (err) {
+      if (promptAbort.signal.aborted) return 'cancelled';
       return this.handleSendError(err);
     }
 
     const conversationId = this.conversationId as string;
-    const turn = this.beginTurn(conversationId);
+    const turn = this.beginTurn(conversationId, promptAbort);
     const content = messageText || attachments.map((a) => `(attached ${a.name})`).join('\n');
 
     try {
-      const stored = await this.deps.api.createMessage(projectId, conversationId, {
-        role: 'user',
-        content,
-        metadata: {
-          source: 'acp',
-          client: this.deps.clientName,
-          ...(attachments.length > 0
-            ? { attachments: attachments.map((a) => ({ name: a.name, mime_type: a.mime_type, size_bytes: a.size_bytes })) }
-            : {}),
+      const stored = await this.deps.api.createMessage(
+        projectId,
+        conversationId,
+        {
+          role: 'user',
+          content,
+          metadata: {
+            source: 'acp',
+            client: this.deps.clientName,
+            ...(attachments.length > 0
+              ? { attachments: attachments.map((a) => ({ name: a.name, mime_type: a.mime_type, size_bytes: a.size_bytes })) }
+              : {}),
+          },
         },
-      });
-      this.seen.add(stored.id);
-      this.knownCount += 1;
-      this.transcript.push({ role: 'user', content });
-      await this.deps.api.sendChatMessage(projectId, {
-        message: content,
-        conversation_id: conversationId,
-        conversation_history: this.history(),
-        message_id: stored.id,
-        ...(attachments.length > 0 ? { attachments } : {}),
-      });
+        turn.abort.signal,
+      );
+      this.markSeen(stored.id);
+      this.pushTranscript({ role: 'user', content });
+      if (turn.finished || turn.abort.signal.aborted) {
+        this.finishTurn('cancelled');
+        return 'cancelled';
+      }
+      await this.deps.api.sendChatMessage(
+        projectId,
+        {
+          message: content,
+          conversation_id: conversationId,
+          conversation_history: this.history(),
+          message_id: stored.id,
+          ...(attachments.length > 0 ? { attachments } : {}),
+        },
+        turn.abort.signal,
+      );
     } catch (err) {
+      if (turn.finished || turn.abort.signal.aborted) {
+        this.finishTurn('cancelled');
+        return 'cancelled';
+      }
       try {
         const reason = await this.handleSendError(err);
         this.finishTurn(reason);
@@ -320,10 +394,13 @@ export class BridgeSession {
 
   /** session/cancel: stop streaming now; ask the backend to stop spawned runs. */
   async cancel(): Promise<void> {
+    this.promptAbort?.abort();
     const turn = this.turn;
-    if (!turn || !this.projectId) return;
+    if (!turn) return;
     const runIds = [...turn.runIds].filter((id) => id !== this.conversationId);
+    turn.abort.abort();
     this.finishTurn('cancelled');
+    if (!this.projectId) return;
     for (const runId of runIds) {
       try {
         await this.deps.api.stopAgentRun(this.projectId, runId);
@@ -370,14 +447,13 @@ export class BridgeSession {
     return null;
   }
 
-  private async createConversation(projectId: string, firstMessage: string): Promise<void> {
+  private async createConversation(projectId: string, firstMessage: string, signal?: AbortSignal): Promise<void> {
     const oneLine = firstMessage.replace(/\s+/g, ' ').trim();
     const title = oneLine.length > 50 ? `${oneLine.slice(0, 47)}...` : oneLine || 'Editor conversation';
-    const conversation = await this.deps.api.createConversation(projectId, title);
+    const conversation = await this.deps.api.createConversation(projectId, title, signal);
     this.conversation = conversation;
     this.conversationId = conversation.id;
     this.seen.clear();
-    this.knownCount = 0;
     await this.deps.index.remember(this.sessionId, { projectId, conversationId: conversation.id });
     await this.deps.emit({ sessionUpdate: 'session_info_update', title: conversation.title, updatedAt: conversation.updated_at });
   }
@@ -414,9 +490,10 @@ export class BridgeSession {
 
   // ---------------------------------------------------------------- turn state
 
-  private beginTurn(conversationId: string): Turn {
+  private beginTurn(conversationId: string, abort: AbortController = new AbortController()): Turn {
     const turn: Turn = {
       id: randomUUID(),
+      abort,
       runIds: new Set([conversationId]),
       replyText: '',
       replyAcpId: `reply-${randomUUID()}`,
@@ -454,13 +531,16 @@ export class BridgeSession {
     if (!turn || turn.finished) return;
     turn.finished = true;
     turn.reason = reason;
+    if (reason === 'cancelled') turn.abort.abort();
     if (turn.idleTimer) clearTimeout(turn.idleTimer);
     if (turn.graceTimer) clearTimeout(turn.graceTimer);
     this.turn = null;
-    void this.flushReply(turn, reason === 'cancelled').finally(() => {
-      if (turn.replyText.trim()) this.transcript.push({ role: 'assistant', content: turn.replyText });
-      if (this.syncQueued) this.scheduleSync();
+    const flushPromise = this.flushReply(turn, reason === 'cancelled').finally(() => {
+      if (turn.replyText.trim()) this.pushTranscript({ role: 'assistant', content: turn.replyText });
+      if (this.pendingFlush === flushPromise) this.pendingFlush = null;
+      if (this.syncQueued && !this.disposed) this.scheduleSync();
     });
+    this.pendingFlush = flushPromise;
     turn.resolve(reason);
   }
 
@@ -499,8 +579,7 @@ export class BridgeSession {
         .createMessage(projectId, conversationId, { role: 'assistant', content: initial, metadata: { source: 'acp_reply' } })
         .then((msg) => {
           turn.replyServerId = msg.id;
-          this.seen.add(msg.id);
-          this.knownCount += 1;
+          this.markSeen(msg.id);
           if (turn.replyText !== initial) turn.replyDirty = true;
         })
         .catch((err) => {
@@ -548,8 +627,7 @@ export class BridgeSession {
           content: turn.replyText,
           metadata: { source: 'acp_reply', ...(cancelled ? { cancelled: true } : {}) },
         });
-        this.seen.add(msg.id);
-        this.knownCount += 1;
+        this.markSeen(msg.id);
       } catch (err) {
         this.deps.log.warn(`could not persist the agent reply: ${errorMessage(err)}`);
       }
@@ -573,11 +651,13 @@ export class BridgeSession {
     this.stream.start().catch((err) => this.deps.log.warn(`live stream unavailable: ${errorMessage(err)}`));
   }
 
-  private async waitForStream(): Promise<void> {
+  private async waitForStream(signal?: AbortSignal): Promise<void> {
     if (!this.stream) return;
+    if (signal?.aborted) throw new Error('Prompt cancelled');
     let timer: NodeJS.Timeout | null = null;
+    let onAbort: (() => void) | null = null;
     try {
-      await Promise.race([
+      const racers: Promise<unknown>[] = [
         this.stream.start(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(
@@ -585,9 +665,19 @@ export class BridgeSession {
             STREAM_CONNECT_TIMEOUT_MS,
           );
         }),
-      ]);
+      ];
+      if (signal) {
+        racers.push(
+          new Promise<never>((_, reject) => {
+            onAbort = () => reject(new Error('Prompt cancelled'));
+            signal.addEventListener('abort', onAbort, { once: true });
+          }),
+        );
+      }
+      await Promise.race(racers);
     } finally {
       if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     }
   }
 
@@ -682,7 +772,7 @@ export class BridgeSession {
       // conversation's run in a busy project.
       if (statusConversation !== this.conversationId) return;
       run = { status, phase: 'analysis', announced: false, serverMessageId: null, approvalShown: false, toolCalls: new Set() };
-      this.runs.set(runId, run);
+      this.trackRun(runId, run);
     }
     if (turn) {
       turn.runIds.add(runId);
@@ -747,8 +837,7 @@ export class BridgeSession {
             metadata: { runId, status, runPhase: 'thinking', intentType: 'action', source: 'acp' },
           });
           run.serverMessageId = msg.id;
-          this.seen.add(msg.id);
-          this.knownCount += 1;
+          this.markSeen(msg.id);
         } catch (err) {
           this.deps.log.warn(`could not record run ${runId} in the conversation: ${errorMessage(err)}`);
         }
@@ -873,20 +962,19 @@ export class BridgeSession {
   /** Public for tests: pull messages written by others and render them. */
   async syncNewMessages(): Promise<void> {
     if (!this.projectId || !this.conversationId || this.disposed) return;
-    const offset = Math.max(0, this.knownCount - SYNC_WINDOW);
     let page: ChatMessage[];
     try {
-      page = await this.deps.api.listMessages(this.projectId, this.conversationId, 500, offset);
+      // offset=0 returns the newest messages (in chronological order within the page).
+      page = await this.deps.api.listMessages(this.projectId, this.conversationId, SYNC_PAGE_LIMIT, 0);
     } catch (err) {
       this.deps.log.warn(`could not refresh the conversation: ${errorMessage(err)}`);
       return;
     }
-    this.knownCount = offset + page.length;
     const fresh = page.filter((m) => !this.seen.has(m.id));
     if (fresh.some((m) => m.author_user_id && !this.names.has(m.author_user_id))) await this.loadNames(false);
     const ctx = this.renderContext();
     for (const msg of fresh) {
-      this.seen.add(msg.id);
+      this.markSeen(msg.id);
       if (msg.role === 'assistant' && this.skipForeignAssistant > 0) {
         this.skipForeignAssistant -= 1;
         this.recordTranscript(msg);
@@ -896,7 +984,7 @@ export class BridgeSession {
         const runId = isRecord(msg.metadata) ? str(msg.metadata.runId) : '';
         if (runId && this.runs.has(runId)) continue;
         if (runId) {
-          this.runs.set(runId, {
+          this.trackRun(runId, {
             status: isRecord(msg.metadata) ? str(msg.metadata.status) || 'running' : 'running',
             phase: 'analysis',
             announced: true,
@@ -958,10 +1046,33 @@ export class BridgeSession {
     };
   }
 
+  private markSeen(id: string): void {
+    this.seen.add(id);
+    if (this.seen.size > MAX_SEEN_IDS) {
+      const oldest = this.seen.values().next().value;
+      if (oldest !== undefined) this.seen.delete(oldest);
+    }
+  }
+
+  private trackRun(runId: string, run: RunState): void {
+    this.runs.set(runId, run);
+    if (this.runs.size > MAX_RUNS) {
+      const oldest = this.runs.keys().next().value;
+      if (oldest !== undefined && oldest !== runId) this.runs.delete(oldest);
+    }
+  }
+
+  private pushTranscript(entry: { role: 'user' | 'assistant'; content: string }): void {
+    this.transcript.push(entry);
+    if (this.transcript.length > MAX_TRANSCRIPT) {
+      this.transcript.splice(0, this.transcript.length - MAX_TRANSCRIPT);
+    }
+  }
+
   private recordTranscript(msg: ChatMessage): void {
     if (!msg.content.trim()) return;
-    if (msg.role === 'user') this.transcript.push({ role: 'user', content: msg.content });
-    else if (msg.role === 'assistant' || msg.role === 'run') this.transcript.push({ role: 'assistant', content: msg.content });
+    if (msg.role === 'user') this.pushTranscript({ role: 'user', content: msg.content });
+    else if (msg.role === 'assistant' || msg.role === 'run') this.pushTranscript({ role: 'assistant', content: msg.content });
   }
 
   private history(): Array<{ role: string; content: string }> {

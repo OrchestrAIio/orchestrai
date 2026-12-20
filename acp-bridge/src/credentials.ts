@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { Logger } from './log.js';
@@ -83,6 +84,9 @@ export interface KeychainBackend {
 }
 
 function quoteForSecurityInteractive(value: string): string {
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error('Keychain value must not contain newline or NUL characters');
+  }
   return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
@@ -233,10 +237,18 @@ export class CredentialStore {
 
   private async writeFile(file: CredentialsFile): Promise<void> {
     await fs.mkdir(this.configDir, { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-    await fs.writeFile(tmp, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
-    await fs.chmod(tmp, 0o600);
-    await fs.rename(tmp, this.filePath);
-    await fs.chmod(this.filePath, 0o600);
+    const tmp = `${this.filePath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+    let renamed = false;
+    try {
+      await fs.writeFile(tmp, `${JSON.stringify(file, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+      await fs.chmod(tmp, 0o600);
+      await fs.rename(tmp, this.filePath);
+      renamed = true;
+      await fs.chmod(this.filePath, 0o600);
+    } finally {
+      if (!renamed) {
+        await fs.unlink(tmp).catch(() => undefined);
+      }
+    }
   }
 }

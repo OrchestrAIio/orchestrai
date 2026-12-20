@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -81,17 +82,29 @@ func Prepare(p, kind string) (*Prepared, error) {
 		if kind != "" && kind != "doc" {
 			return nil, fmt.Errorf("a URL can only be published as kind doc")
 		}
+		if findings := ScanSecrets("url", p); len(findings) > 0 {
+			return nil, &SecretsError{Findings: findings}
+		}
 		return &Prepared{Kind: "doc", URL: p, Metadata: map[string]any{}}, nil
 	}
-	fi, err := os.Stat(p)
+	fi, err := os.Lstat(p)
 	if err != nil {
 		return nil, err
 	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s is a symlink; publish real files only", p)
+	}
+	if !fi.IsDir() && !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", p)
+	}
 	if !fi.IsDir() && strings.EqualFold(filepath.Base(p), "SKILL.md") {
 		p = filepath.Dir(p)
-		fi, err = os.Stat(p)
+		fi, err = os.Lstat(p)
 		if err != nil {
 			return nil, err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s is a symlink; publish real files only", p)
 		}
 	}
 	var prep *Prepared
@@ -139,14 +152,51 @@ func fileEntry(rel string, data []byte) api.LibraryFile {
 	return f
 }
 
+func readRegularFileBounded(p string, limit int64) ([]byte, error) {
+	info, err := os.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s is a symlink; publish real files only", p)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", p)
+	}
+	if info.Size() > limit {
+		return nil, fmt.Errorf("%s is larger than %d KiB", p, limit>>10)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s is larger than %d KiB", p, limit>>10)
+	}
+	return data, nil
+}
+
 func prepareDir(dir, kind string) (*Prepared, error) {
 	skillPath := filepath.Join(dir, "SKILL.md")
-	if _, err := os.Stat(skillPath); err != nil {
+	sfi, serr := os.Lstat(skillPath)
+	if serr != nil {
 		if kind == "" {
 			return nil, fmt.Errorf("%s has no SKILL.md; pass a skill directory or a single file (or --kind)", dir)
 		}
 		if kind == "skill" {
 			return nil, fmt.Errorf("a skill directory needs a SKILL.md")
+		}
+	} else {
+		if sfi.Mode()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s is a symlink; publish real files only", skillPath)
+		}
+		if !sfi.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s is not a regular file", skillPath)
 		}
 	}
 	if kind == "" {
@@ -177,14 +227,7 @@ func prepareDir(dir, kind string) (*Prepared, error) {
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if info.Size() > MaxFileBytes {
-			return fmt.Errorf("%s is larger than %d KiB", path, MaxFileBytes>>10)
-		}
-		data, err := os.ReadFile(path)
+		data, err := readRegularFileBounded(path, MaxFileBytes)
 		if err != nil {
 			return err
 		}
@@ -207,7 +250,7 @@ func prepareDir(dir, kind string) (*Prepared, error) {
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	prep := &Prepared{Kind: kind, Files: files, Metadata: map[string]any{}}
-	if data, err := os.ReadFile(skillPath); err == nil {
+	if data, err := readRegularFileBounded(skillPath, MaxFileBytes); err == nil {
 		fm := ParseFrontmatter(string(data))
 		prep.Metadata = fm
 		prep.Name, _ = fm["name"].(string)
@@ -220,14 +263,7 @@ func prepareDir(dir, kind string) (*Prepared, error) {
 }
 
 func prepareFile(p, kind string) (*Prepared, error) {
-	info, err := os.Stat(p)
-	if err != nil {
-		return nil, err
-	}
-	if info.Size() > MaxFileBytes {
-		return nil, fmt.Errorf("%s is larger than %d KiB", p, MaxFileBytes>>10)
-	}
-	data, err := os.ReadFile(p)
+	data, err := readRegularFileBounded(p, MaxFileBytes)
 	if err != nil {
 		return nil, err
 	}

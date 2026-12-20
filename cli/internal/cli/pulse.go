@@ -51,7 +51,7 @@ func (a *App) cmdPulse(ctx context.Context, args []string) error {
 			prio := strings.ToUpper(orDash(act.Priority))
 			fmt.Fprintf(w, "  %d. [%s] %s — %s\n", i+1, prio, act.Label, act.Detail)
 			if act.Prompt != "" {
-				fmt.Fprintf(w, "     Run:  %s ask %q\n", a.Prog, act.Prompt)
+				fmt.Fprintf(w, "     Run:  %s ask %s\n", a.Prog, shellQuote(act.Prompt))
 			} else if act.Href != "" {
 				href := act.Href
 				if strings.HasPrefix(href, "/") && appBase != "" {

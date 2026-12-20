@@ -2,6 +2,8 @@ package project
 
 import (
 	"bufio"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -54,36 +56,122 @@ func NormalizeRemoteURL(raw string) string {
 	return host + "/" + path
 }
 
-// gitConfigPath finds the repo's config, following worktree .git files.
-func gitConfigPath(root string) string {
-	dotgit := filepath.Join(root, ".git")
-	info, err := os.Stat(dotgit)
+const (
+	maxGitPointerBytes = 4096
+	maxGitConfigBytes  = 256 * 1024
+)
+
+func readRegularBounded(p string, limit int64) ([]byte, bool) {
+	fi, err := os.Lstat(p)
+	if err != nil || fi.Mode()&fs.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, false
+	}
+	f, err := os.Open(p)
 	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, false
+	}
+	return data, true
+}
+
+func isWithinDir(parent, target string) bool {
+	rel, err := filepath.Rel(parent, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func isExpectedGitDir(rootAbs, gitdir string) bool {
+	if isWithinDir(rootAbs, gitdir) {
+		return true
+	}
+	// Legitimate external gitdir pointers live under a parent repo's
+	// .git/worktrees/<name> or .git/modules/<name> (or a bare *.git dir).
+	parts := strings.Split(filepath.ToSlash(filepath.Clean(gitdir)), "/")
+	for i := 0; i < len(parts)-2; i++ {
+		if (parts[i] == ".git" || strings.HasSuffix(parts[i], ".git")) &&
+			(parts[i+1] == "worktrees" || parts[i+1] == "modules") {
+			return true
+		}
+	}
+	return false
+}
+
+// gitConfigPath finds the repo's config, following safe worktree .git files
+// while rejecting symlinks and unexpected external gitdir/commondir escapes.
+func gitConfigPath(root string) string {
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return ""
+	}
+	dotgit := filepath.Join(rootAbs, ".git")
+	info, err := os.Lstat(dotgit)
+	if err != nil || info.Mode()&fs.ModeSymlink != 0 {
 		return ""
 	}
 	if info.IsDir() {
-		return filepath.Join(dotgit, "config")
-	}
-	data, err := os.ReadFile(dotgit)
-	if err != nil {
+		cfg := filepath.Join(dotgit, "config")
+		if cfi, cerr := os.Lstat(cfg); cerr == nil && cfi.Mode()&fs.ModeSymlink == 0 && cfi.Mode().IsRegular() {
+			return cfg
+		}
 		return ""
 	}
-	gitdir, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:")
+	if !info.Mode().IsRegular() {
+		return ""
+	}
+	data, ok := readRegularBounded(dotgit, maxGitPointerBytes)
+	if !ok {
+		return ""
+	}
+	firstLine, _, _ := strings.Cut(strings.TrimSpace(string(data)), "\n")
+	gitdir, ok := strings.CutPrefix(strings.TrimSpace(firstLine), "gitdir:")
 	if !ok {
 		return ""
 	}
 	gitdir = strings.TrimSpace(gitdir)
+	if gitdir == "" || strings.ContainsRune(gitdir, 0) {
+		return ""
+	}
 	if !filepath.IsAbs(gitdir) {
-		gitdir = filepath.Join(root, gitdir)
+		gitdir = filepath.Join(rootAbs, gitdir)
 	}
-	if common, err := os.ReadFile(filepath.Join(gitdir, "commondir")); err == nil {
+	gitdir = filepath.Clean(gitdir)
+	if !isExpectedGitDir(rootAbs, gitdir) {
+		return ""
+	}
+	if gfi, gerr := os.Lstat(gitdir); gerr != nil || gfi.Mode()&fs.ModeSymlink != 0 || !gfi.IsDir() {
+		return ""
+	}
+	targetDir := gitdir
+	if common, cok := readRegularBounded(filepath.Join(gitdir, "commondir"), maxGitPointerBytes); cok {
 		c := strings.TrimSpace(string(common))
-		if !filepath.IsAbs(c) {
-			c = filepath.Join(gitdir, c)
+		if c == "" || filepath.IsAbs(c) || strings.ContainsRune(c, 0) {
+			return ""
 		}
-		return filepath.Join(c, "config")
+		resolved := filepath.Clean(filepath.Join(gitdir, c))
+		// commondir must point upward to an enclosing .git directory (never escape sideways).
+		if !isWithinDir(resolved, gitdir) {
+			return ""
+		}
+		base := filepath.Base(resolved)
+		if base != ".git" && !strings.HasSuffix(base, ".git") && !isWithinDir(rootAbs, resolved) {
+			return ""
+		}
+		if cfi, cerr := os.Lstat(resolved); cerr != nil || cfi.Mode()&fs.ModeSymlink != 0 || !cfi.IsDir() {
+			return ""
+		}
+		targetDir = resolved
 	}
-	return filepath.Join(gitdir, "config")
+	cfg := filepath.Join(targetDir, "config")
+	if cfi, cerr := os.Lstat(cfg); cerr != nil || cfi.Mode()&fs.ModeSymlink != 0 || !cfi.Mode().IsRegular() {
+		return ""
+	}
+	return cfg
 }
 
 // originURL reads [remote "origin"] url (or the first remote's url).
@@ -98,7 +186,7 @@ func originURL(root string) string {
 	}
 	defer f.Close()
 	var section, first, origin string
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(io.LimitReader(f, maxGitConfigBytes))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if strings.HasPrefix(line, "[") {

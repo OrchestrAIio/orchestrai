@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const { binaryPath, install, invokedAs } = require('../lib/binary');
 
-async function main() {
+async function main(defaultProg) {
   let bin = binaryPath();
   if (!fs.existsSync(bin)) {
     if (process.env.ORCHESTRAI_CLI_BINARY_PATH) {
@@ -23,7 +23,7 @@ async function main() {
       return 1;
     }
   }
-  const prog = invokedAs(process.env, process.argv[1] || '');
+  const prog = defaultProg || invokedAs(process.env, process.argv[1] || '');
   const argv0 = prog === 'ork' ? 'ork' : 'orchestrai';
   // The binary prints this name in every hint (`npx @orchestrai/cli init`).
   const env = { ...process.env, ORCHESTRAI_CLI_INVOKED_AS: prog };
@@ -33,10 +33,26 @@ async function main() {
     return 1;
   }
   if (res.signal) {
-    process.kill(process.pid, res.signal);
+    if (process.platform === 'win32') {
+      return 1;
+    }
+    try {
+      process.kill(process.pid, res.signal);
+    } catch {
+      return 1;
+    }
     return 1;
   }
   return res.status ?? 1;
 }
 
-main().then(code => process.exit(code));
+if (require.main === module) {
+  main()
+    .then(code => process.exit(code))
+    .catch(err => {
+      process.stderr.write(`orchestrai: ${err && err.message ? err.message : String(err)}\n`);
+      process.exit(1);
+    });
+}
+
+module.exports = { main };

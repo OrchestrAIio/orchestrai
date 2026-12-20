@@ -44,12 +44,17 @@ function validHttpUrl(name: string, raw: string): string {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error(`${name} must be an http(s) URL: ${raw}`);
   }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${name} must not contain credentials: ${raw}`);
+  }
   if (
     parsed.protocol === 'http:' &&
     !['localhost', '127.0.0.1', '[::1]', '::1'].includes(parsed.hostname)
   ) {
     throw new Error(`${name} must use https (plain http is only allowed for localhost): ${raw}`);
   }
+  parsed.search = '';
+  parsed.hash = '';
   return trimSlash(parsed.toString());
 }
 

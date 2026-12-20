@@ -40,6 +40,7 @@ type fakeBackend struct {
 	version       int
 	files         []bundleFile
 	bundleLimit   bool // respond 402 to bundle requests
+	chatRequest   map[string]any
 	chatLimit     bool
 	bundleGets    int
 	notModified   int
@@ -320,6 +321,15 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 		fb.mu.Unlock()
 		writeJSON(w, 201, map[string]any{"id": fmt.Sprintf("m%d", len(fb.messages)), "role": body["role"], "content": body["content"]})
 	}))
+	mux.HandleFunc("GET /api/v1/models", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("project_id") != "p1" {
+			t.Error("missing project")
+		}
+		writeJSON(w, 200, map[string]any{"per_message_model": true, "models": []map[string]any{
+			{"id": "gpt-6.3-astra", "allowed": true, "multiplier": "4x", "efforts": []string{"medium", "high"}},
+			{"id": "blocked", "allowed": false},
+		}})
+	}))
 	mux.HandleFunc("POST /api/v1/projects/{id}/chat/message", auth(func(w http.ResponseWriter, r *http.Request) {
 		fb.mu.Lock()
 		limited := fb.chatLimit
@@ -330,6 +340,9 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 		}
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		fb.mu.Lock()
+		fb.chatRequest = body
+		fb.mu.Unlock()
 		conv, _ := body["conversation_id"].(string)
 		var c *websocket.Conn
 		select {

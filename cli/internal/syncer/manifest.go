@@ -47,9 +47,48 @@ func NewManifest() *Manifest {
 	return &Manifest{Files: map[string]string{}, Entries: map[string]ManifestEntry{}}
 }
 
+func checkManifestPath(root string) (string, bool, error) {
+	dirPath := filepath.Join(root, ".orchestrai")
+	dfi, derr := os.Lstat(dirPath)
+	if derr != nil {
+		if errors.Is(derr, fs.ErrNotExist) {
+			return filepath.Join(root, filepath.FromSlash(ManifestRel)), false, nil
+		}
+		return "", false, derr
+	}
+	if dfi.Mode()&fs.ModeSymlink != 0 {
+		return "", false, &PathError{Path: ".orchestrai", Reason: "is a symlink"}
+	}
+	if !dfi.IsDir() {
+		return "", false, &PathError{Path: ".orchestrai", Reason: "is not a directory"}
+	}
+	p := filepath.Join(root, filepath.FromSlash(ManifestRel))
+	fi, err := os.Lstat(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return p, false, nil
+		}
+		return "", false, err
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		return "", false, &PathError{Path: ManifestRel, Reason: "is a symlink"}
+	}
+	if !fi.Mode().IsRegular() {
+		return "", false, &PathError{Path: ManifestRel, Reason: "is not a regular file"}
+	}
+	return p, true, nil
+}
+
 // LoadManifest reads the manifest; ok is false when it does not exist.
 func LoadManifest(root string) (m *Manifest, ok bool, err error) {
-	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(ManifestRel)))
+	p, exists, err := checkManifestPath(root)
+	if err != nil {
+		return nil, false, err
+	}
+	if !exists {
+		return NewManifest(), false, nil
+	}
+	data, err := os.ReadFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return NewManifest(), false, nil
 	}
@@ -78,10 +117,17 @@ func (m *Manifest) Marshal() []byte {
 // Hash is the sha256 of the serialized manifest (sent in sync reports).
 func (m *Manifest) Hash() string { return SHA256Hex(m.Marshal()) }
 
-// Save writes the manifest atomically.
+// Save writes the manifest atomically, refusing symlinks in .orchestrai.
 func (m *Manifest) Save(root string) error {
-	p := filepath.Join(root, filepath.FromSlash(ManifestRel))
+	p, _, err := checkManifestPath(root)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	// Re-verify after MkdirAll so no symlink appeared in .orchestrai.
+	if _, _, err := checkManifestPath(root); err != nil {
 		return err
 	}
 	return writeAtomic(p, m.Marshal(), 0o644)

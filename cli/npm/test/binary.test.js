@@ -58,15 +58,27 @@ test('install verifies the checksum before writing', async t => {
   process.env.ORCHESTRAI_CLI_BINARY_PATH = path.join(dir, 'orchestrai');
   t.after(() => {
     delete process.env.ORCHESTRAI_CLI_DOWNLOAD_BASE;
+    delete process.env.ORCHESTRAI_CLI_ALLOW_INSECURE_LOCAL_DOWNLOAD;
     delete process.env.ORCHESTRAI_CLI_BINARY_PATH;
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  // Insecure http:// loopback must be refused without the test opt-in flag.
+  assert.throws(() => binary.downloadBase(version), /https: is required/);
+
+  process.env.ORCHESTRAI_CLI_ALLOW_INSECURE_LOCAL_DOWNLOAD = '1';
 
   const dest = await binary.install({ version });
   assert.deepEqual(fs.readFileSync(dest), payload);
   if (process.platform !== 'win32') {
     assert.equal(fs.statSync(dest).mode & 0o777, 0o755);
   }
+
+  // Non-loopback http:// must still be refused even with the local test flag set.
+  const prevBase = process.env.ORCHESTRAI_CLI_DOWNLOAD_BASE;
+  process.env.ORCHESTRAI_CLI_DOWNLOAD_BASE = 'http://evil.example.com/dl';
+  assert.throws(() => binary.downloadBase(version), /https: is required/);
+  process.env.ORCHESTRAI_CLI_DOWNLOAD_BASE = prevBase;
 
   fs.rmSync(dest);
   files[binary.checksumsName(version)] = `${'0'.repeat(64)}  ${asset}\n`;
@@ -82,6 +94,50 @@ test('invokedAs names npx runs so hints stay copyable', () => {
   assert.equal(binary.invokedAs({}, '/home/a/.npm/_npx/abc/node_modules/@orchestrai/cli/bin/orchestrai.js'), 'npx @orchestrai/cli');
   assert.equal(binary.invokedAs({}, 'C:\\Users\\a\\AppData\\Local\\npm-cache\\_npx\\abc\\node_modules\\.bin\\orchestrai'), 'npx @orchestrai/cli');
   assert.equal(binary.invokedAs({}, '/usr/local/bin/ork'), 'ork');
+  assert.equal(binary.invokedAs({}, 'C:\\Users\\a\\AppData\\Roaming\\npm\\node_modules\\@orchestrai\\cli\\bin\\ork.js'), 'ork');
   assert.equal(binary.invokedAs({}, '/usr/local/bin/orchestrai'), 'orchestrai');
   assert.equal(binary.invokedAs({ npm_command: 'run-script' }, '/repo/node_modules/.bin/orchestrai'), 'orchestrai');
+});
+
+test('install caps checksums.txt size, supports bundled checksums.json, and wires ork bin', async t => {
+  const pkg = require('../package.json');
+  assert.equal(pkg.bin.ork, './bin/ork.js');
+  assert.equal(pkg.repository.directory, 'cli/orchestrai/npm');
+  assert.ok(fs.existsSync(path.join(__dirname, '..', 'bin', 'ork.js')));
+
+  const version = '9.9.8';
+  const asset = binary.assetName(version);
+  const payload = Buffer.from('#!/bin/sh\necho bundled\n');
+  const oversizedChecksums = Buffer.alloc(binary.MAX_CHECKSUMS_BYTES + 1024, 'a');
+  const files = {
+    [asset]: payload,
+    [binary.checksumsName(version)]: oversizedChecksums,
+  };
+  const srv = await serve(files);
+  t.after(() => srv.close());
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orchestrai-npm-bundled-'));
+  process.env.ORCHESTRAI_CLI_DOWNLOAD_BASE = `http://127.0.0.1:${srv.address().port}/dl`;
+  process.env.ORCHESTRAI_CLI_ALLOW_INSECURE_LOCAL_DOWNLOAD = '1';
+  process.env.ORCHESTRAI_CLI_BINARY_PATH = path.join(dir, 'orchestrai');
+  t.after(() => {
+    delete process.env.ORCHESTRAI_CLI_DOWNLOAD_BASE;
+    delete process.env.ORCHESTRAI_CLI_ALLOW_INSECURE_LOCAL_DOWNLOAD;
+    delete process.env.ORCHESTRAI_CLI_BINARY_PATH;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // Oversized checksums.txt (> 1 MiB) must be rejected.
+  await assert.rejects(binary.install({ version }), /exceeds maximum allowed size/);
+
+  // Bundled checksums.json bypasses remote checksums.txt and enforces pinned hash.
+  const bundledFile = path.join(dir, 'checksums.json');
+  fs.writeFileSync(bundledFile, JSON.stringify({ [asset]: binary.sha256(payload) }));
+  const logs = [];
+  const dest = await binary.install({
+    version,
+    log: m => logs.push(m),
+    bundledChecksumsFile: bundledFile,
+  });
+  assert.deepEqual(fs.readFileSync(dest), payload);
+  assert.ok(logs.some(m => m.includes('ORCHESTRAI_CLI_DOWNLOAD_BASE')));
 });

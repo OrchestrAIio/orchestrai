@@ -227,8 +227,34 @@ export async function pollDeviceAuthorization(
   }
 }
 
+/** Checks that a browser verification URL is http(s) (localhost-only for http) and pinned to one of the allowed base origins. */
+export function isAllowedVerificationUrl(url: string, allowedBases: string[]): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.protocol === 'http:') {
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]' && host !== '::1') {
+      return false;
+    }
+  }
+  const allowedOrigins = new Set<string>();
+  for (const base of allowedBases) {
+    try {
+      allowedOrigins.add(new URL(base).origin);
+    } catch {
+      // ignore invalid base
+    }
+  }
+  return allowedOrigins.has(parsed.origin);
+}
+
 /** Opens a URL in the user's browser without a shell; failures are non-fatal. */
-export function openBrowser(url: string): boolean {
+export function openBrowser(url: string, allowedBases?: string[]): boolean {
   // Headless machines / CI: print the link only.
   if (['1', 'true', 'yes'].includes((process.env.ORCHESTRAI_NO_BROWSER ?? '').toLowerCase())) return false;
   let parsed: URL;
@@ -238,6 +264,15 @@ export function openBrowser(url: string): boolean {
     return false;
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.protocol === 'http:') {
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]' && host !== '::1') {
+      return false;
+    }
+  }
+  if (allowedBases && allowedBases.length > 0 && !isAllowedVerificationUrl(url, allowedBases)) {
+    return false;
+  }
   const target = parsed.toString();
   const [cmd, args] =
     process.platform === 'darwin'

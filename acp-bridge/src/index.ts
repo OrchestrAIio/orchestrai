@@ -118,7 +118,24 @@ async function main(argv: string[]): Promise<number> {
     case 'serve': {
       const log = createLogger(config.debug);
       const agent = new OrchestraiAcpAgent({ config, log });
-      await agent.serveStdio();
+      let shuttingDown = false;
+      const onSignal = (sig: NodeJS.Signals) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        log.debug(`received ${sig}; shutting down`);
+        void agent.shutdown().finally(() => {
+          process.exit(sig === 'SIGINT' ? 130 : 143);
+        });
+      };
+      process.on('SIGINT', onSignal);
+      process.on('SIGTERM', onSignal);
+      try {
+        await agent.serveStdio();
+        await agent.shutdown();
+      } finally {
+        process.off('SIGINT', onSignal);
+        process.off('SIGTERM', onSignal);
+      }
       return 0;
     }
     case 'login':

@@ -39,17 +39,37 @@ type strategy interface {
 	Remove(current []byte) (out []byte, deleteFile bool, err error)
 }
 
+func managedBlockFor(relPath string) managedBlock {
+	if strings.HasSuffix(strings.ToLower(relPath), ".toml") {
+		return managedBlock{path: relPath, begin: TOMLBegin, end: TOMLEnd}
+	}
+	return managedBlock{path: relPath, begin: MDBegin, end: MDEnd}
+}
+
+// ExtractManagedBlock locates and returns the LF-normalized inner content of
+// the single orchestrai managed block in content, reusing managedBlock.locate
+// so malformed/duplicate/reversed markers fail closed.
+func ExtractManagedBlock(relPath string, content []byte) (string, bool, error) {
+	mb := managedBlockFor(relPath)
+	loc, found, err := mb.locate(content)
+	if err != nil || !found {
+		return "", false, err
+	}
+	return string(NormalizeLF(content[loc.innerStart:loc.innerEnd])), true, nil
+}
+
 func strategyFor(name, relPath string) (strategy, error) {
+	return strategyForWithOpts(name, relPath, Options{})
+}
+
+func strategyForWithOpts(name, relPath string, opts Options) (strategy, error) {
 	switch name {
 	case StrategyFile:
 		return fileStrategy{}, nil
 	case StrategyManagedBlock:
-		if strings.HasSuffix(strings.ToLower(relPath), ".toml") {
-			return managedBlock{path: relPath, begin: TOMLBegin, end: TOMLEnd}, nil
-		}
-		return managedBlock{path: relPath, begin: MDBegin, end: MDEnd}, nil
+		return managedBlockFor(relPath), nil
 	case StrategyJSONMerge:
-		return jsonMerge{path: relPath}, nil
+		return jsonMerge{path: relPath, additive: opts.Additive}, nil
 	}
 	return nil, fmt.Errorf("%s: unknown strategy %q", relPath, name)
 }

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,7 +80,18 @@ func TestAddAnonymousAutoFallbackAndLocalFlag(t *testing.T) {
 	}
 	fb.mu.Unlock()
 
-	for _, ref := range []string{"acme/api-rule", "acme/github-mcp", "acme/release-wf", "acme/sec-agent", "acme/arch-doc"} {
+	// Community mcp_server must warn with command/args and refuse without --yes in non-interactive mode.
+	if code := app.run(t, "add", "acme/github-mcp", "--local"); code != ExitRefused {
+		t.Fatalf("expected ExitRefused without --yes for local mcp_server, got %d: %s %s", code, app.out, app.errOut)
+	}
+	if !strings.Contains(app.errOut.String(), "npx") || !strings.Contains(app.errOut.String(), "@modelcontextprotocol/server-github") {
+		t.Fatalf("expected mcp_server warning to print command and args, got: %s", app.errOut.String())
+	}
+	if code := app.run(t, "add", "acme/github-mcp", "--local", "--yes"); code != 0 {
+		t.Fatalf("local add acme/github-mcp --yes failed (%d): %s %s", code, app.out, app.errOut)
+	}
+
+	for _, ref := range []string{"acme/api-rule", "acme/release-wf", "acme/sec-agent", "acme/arch-doc"} {
 		if code := app.run(t, "add", ref, "--local"); code != 0 {
 			t.Fatalf("local add %s failed (%d): %s %s", ref, code, app.out, app.errOut)
 		}
@@ -198,8 +210,8 @@ jobs:
 `)
 	write(".env", "DATABASE_URL=postgres://user:pass@localhost/db\n")
 	write(".env.example", "DATABASE_URL=postgres://user:pass@localhost/db\n")
-	write("config.go", "package cfg\nconst k = \"AKIAIOSFODNN7EXAMPLE\"\nconst g = \"ghp_1234567890abcdefghij123456\"\nconst s = \"sk_live_1234567890abcdef12\"\n")
-	write("key.pem", "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n")
+	write("config.go", "package cfg\nconst k = \"AKIA"+strings.Repeat("X", 16)+"\"\nconst g = \"ghp_1234567890abcdefghij123456\"\nconst s = \"sk_live_1234567890abcdef12\"\n")
+	write("key.pem", string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: []byte("fake test data")})))
 
 	fb := newFakeBackend(t)
 	app := newTestApp(t, fb, dir)

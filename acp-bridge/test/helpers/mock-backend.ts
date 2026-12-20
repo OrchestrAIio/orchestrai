@@ -330,6 +330,9 @@ export class MockBackend {
       const conversationId = cm[1] ?? '';
       const conv = this.conversations.find((c) => c.id === conversationId && c.project_id === projectId);
       if (!conv) return send(404, { error: 'Conversation not found' });
+      if (!cm[2] && method === 'GET') {
+        return send(200, conv);
+      }
       if (cm[2] === '/participants' && method === 'GET') {
         const owner = this.users.get(conv.user_id);
         const participants = [...this.users.values()]
@@ -344,7 +347,13 @@ export class MockBackend {
       if (cm[2] === '/messages' && !cm[3] && method === 'GET') {
         const limit = Number(url.searchParams.get('limit') ?? 100);
         const offset = Number(url.searchParams.get('offset') ?? 0);
-        return send(200, { messages: this.messagesOf(conversationId).slice(offset, offset + limit), limit, offset });
+        const before = url.searchParams.get('before');
+        const filtered = this.messagesOf(conversationId).filter((m) => !before || m.created_at < before);
+        // Mirror backend-go: newest-first slice (with 1 lookahead), returned chronologically.
+        const newestFirst = [...filtered].reverse().slice(offset, offset + limit + 1);
+        const hasEarlier = newestFirst.length > limit;
+        const page = (hasEarlier ? newestFirst.slice(0, limit) : newestFirst).reverse();
+        return send(200, { messages: page, limit, offset, has_earlier: hasEarlier });
       }
       if (cm[2] === '/messages' && !cm[3] && method === 'POST') {
         if (!conv.can_post) return send(403, { error: 'read only', code: 'CONVERSATION_READ_ONLY' });

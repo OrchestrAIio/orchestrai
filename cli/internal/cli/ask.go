@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,7 +20,10 @@ import (
 const (
 	maxAskAttachFiles     = 5
 	maxAskAttachFileBytes = 128 * 1024
+	maxAskReplyBytes      = 10 << 20 // 10 MiB cap on streamed assistant reply
 )
+
+const envAllowCrossOriginWS = "ORCHESTRAI_ALLOW_CROSS_ORIGIN_WS"
 
 type stringSliceFlag []string
 
@@ -45,19 +50,33 @@ func (a *App) buildAskPromptWithFiles(question string, files []string) (string, 
 		if !filepath.IsAbs(p) && a.Dir != "" {
 			p = filepath.Join(a.Dir, p)
 		}
-		info, err := os.Stat(p)
+		info, err := os.Lstat(p)
 		if err != nil {
 			return "", fmt.Errorf("read --file %q: %w", raw, err)
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return "", usagef("--file %q is a symlink; pass a regular file", raw)
 		}
 		if info.IsDir() {
 			return "", usagef("--file %q is a directory; pass a file path", raw)
 		}
+		if !info.Mode().IsRegular() {
+			return "", usagef("--file %q is not a regular file", raw)
+		}
 		if info.Size() > maxAskAttachFileBytes {
 			return "", usagef("--file %q is %d bytes (limit %d bytes)", raw, info.Size(), maxAskAttachFileBytes)
 		}
-		data, err := os.ReadFile(p)
+		f, err := os.Open(p)
 		if err != nil {
 			return "", fmt.Errorf("read --file %q: %w", raw, err)
+		}
+		data, rerr := io.ReadAll(io.LimitReader(f, maxAskAttachFileBytes+1))
+		f.Close()
+		if rerr != nil {
+			return "", fmt.Errorf("read --file %q: %w", raw, rerr)
+		}
+		if len(data) > maxAskAttachFileBytes {
+			return "", usagef("--file %q exceeds limit of %d bytes", raw, maxAskAttachFileBytes)
 		}
 		b.WriteString("\n\n<attached_file path=\"")
 		b.WriteString(filepath.ToSlash(raw))
@@ -101,6 +120,10 @@ type statusData struct {
 
 // wsURLFor derives ws(s)://host/ws from the API URL.
 func wsURLFor(apiURL string) (string, error) {
+	apiParsed, err := url.Parse(apiURL)
+	if err != nil {
+		return "", err
+	}
 	if v := strings.TrimSpace(os.Getenv(EnvWSURL)); v != "" {
 		u, err := url.Parse(v)
 		if err != nil || u.Host == "" {
@@ -111,13 +134,15 @@ func wsURLFor(apiURL string) (string, error) {
 		if u.Scheme != "wss" && !(u.Scheme == "ws" && isLoopback) {
 			return "", fmt.Errorf("%s must use wss:// (ws:// allowed only for localhost)", EnvWSURL)
 		}
+		allowCross := os.Getenv(envAllowCrossOriginWS)
+		allowCrossOrigin := allowCross == "1" || strings.EqualFold(allowCross, "true")
+		if !allowCrossOrigin && !strings.EqualFold(u.Hostname(), apiParsed.Hostname()) {
+			return "", fmt.Errorf("%s host %q does not match API host %q (set %s=1 to opt in)", EnvWSURL, u.Hostname(), apiParsed.Hostname(), envAllowCrossOriginWS)
+		}
 		u.Path = strings.TrimRight(u.Path, "/")
 		return u.String(), nil
 	}
-	u, err := url.Parse(apiURL)
-	if err != nil {
-		return "", err
-	}
+	u := *apiParsed
 	switch u.Scheme {
 	case "https":
 		u.Scheme = "wss"
@@ -130,6 +155,10 @@ func wsURLFor(apiURL string) (string, error) {
 
 func (a *App) cmdAsk(ctx context.Context, args []string) error {
 	fs := a.flags("ask", `"<question>" [--conversation <id>] [--file <path>...] [--json] [flags]`)
+	local := fs.String("local", "", "use the signed-in codex or agy CLI for a local question")
+	model := fs.String("model", "", "one-turn hosted catalog ID or local CLI model ID")
+	effort := fs.String("effort", "", "one-turn reasoning effort supported by the selected model")
+	list := fs.Bool("list-models", false, "show available model IDs and supported reasoning efforts")
 	conv := fs.String("conversation", "", "continue this conversation (default: start a new one)")
 	timeout := fs.Duration("timeout", 10*time.Minute, "give up waiting for the reply after this long")
 	projectFlag := fs.String("project", "", "team space id")
@@ -141,6 +170,17 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	if *local != "" && (*conv != "" || *projectFlag != "" || *apiFlag != "") {
+		return usagef("--local cannot be combined with hosted conversation, project or API flags")
+	}
+	if *local == "" && *effort != "" && *model == "" {
+		return usagef("hosted --effort requires --model")
+	}
+	if *list && (len(fs.Args()) != 0 || len(files) != 0 || *model != "" || *effort != "") {
+		return usagef("--list-models takes no question, files or model")
+	}
 	question := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if question == "-" {
 		data, err := io.ReadAll(io.LimitReader(a.Stdin, 1<<20))
@@ -149,19 +189,53 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 		}
 		question = strings.TrimSpace(string(data))
 	}
-	if question == "" {
+	if question == "" && !*list {
 		return usagef(`ask needs a question, e.g. %s ask "why is the deploy failing?"`, a.Prog)
 	}
 	prompt, err := a.buildAskPromptWithFiles(question, files)
 	if err != nil {
 		return err
 	}
+	if *local != "" {
+		return a.askLocal(ctx, *local, *model, *effort, prompt, *jsonOut, *list)
+	}
 	s, err := a.projectSession(*apiFlag, *projectFlag)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, *timeout)
-	defer cancel()
+	if *list || *model != "" {
+		catalog, err := s.client.ChatModels(ctx, s.projectID)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, m := range catalog.Models {
+			if !m.Allowed {
+				continue
+			}
+			if *list && !*jsonOut {
+				fmt.Fprintf(a.Stdout, "%s\t%s\t%s\n", m.ID, m.Multiplier, strings.Join(m.Efforts, ","))
+			}
+			if m.ID == *model {
+				if *effort != "" && !slices.Contains(m.Efforts, *effort) {
+					return usagef("unsupported effort for %s, see ask --list-models", m.ID)
+				}
+				found = true
+			}
+		}
+		if *list {
+			if *jsonOut {
+				return a.printJSON(catalog)
+			}
+			return nil
+		}
+		if !catalog.PerMessage {
+			return errors.New("server does not support per-message models yet")
+		}
+		if !found {
+			return usagef("unknown or unavailable model, see ask --list-models")
+		}
+	}
 
 	// Connect the stream before sending so no token is missed.
 	ticket, err := s.client.WSTicket(ctx)
@@ -189,9 +263,12 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 	}
 	conn, _, err := websocket.Dial(ctx, wsParsed.String(), dialOpts)
 	if err != nil {
-		// Redact the single-use ticket query parameter from any dial error output.
+		// Redact both raw and URL-encoded forms of the single-use ticket from any dial error output.
 		msg := err.Error()
 		if ticket != "" {
+			if escaped := url.QueryEscape(ticket); escaped != ticket {
+				msg = strings.ReplaceAll(msg, escaped, "[REDACTED]")
+			}
 			msg = strings.ReplaceAll(msg, ticket, "[REDACTED]")
 		}
 		return fmt.Errorf("connect to the live stream: %s", msg)
@@ -228,7 +305,7 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 	if _, err := s.client.AddMessage(ctx, s.projectID, conversationID, "user", prompt); err != nil && !*jsonOut {
 		fmt.Fprintf(a.Stderr, "Warning: could not save your message to the conversation (%v)\n", err)
 	}
-	if err := s.client.SendChat(ctx, s.projectID, conversationID, prompt, history); err != nil {
+	if err := s.client.SendChat(ctx, s.projectID, conversationID, prompt, *model, *effort, history); err != nil {
 		return err
 	}
 
@@ -316,6 +393,17 @@ func (a *App) streamReply(ctx context.Context, conn *websocket.Conn, conversatio
 				delta = td.Delta
 			}
 			if delta != "" {
+				if reply.Len()+len(delta) > maxAskReplyBytes {
+					remaining := maxAskReplyBytes - reply.Len()
+					if remaining > 0 {
+						chunk := delta[:remaining]
+						reply.WriteString(chunk)
+						if !quiet {
+							fmt.Fprint(a.Stdout, chunk)
+						}
+					}
+					return reply.String(), "", fmt.Errorf("live stream reply exceeded %d-byte safety limit", maxAskReplyBytes)
+				}
 				reply.WriteString(delta)
 				if !quiet {
 					fmt.Fprint(a.Stdout, delta)

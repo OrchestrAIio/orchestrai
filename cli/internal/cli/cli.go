@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/OrchestrAIio/orchestrai/cli/internal/api"
@@ -51,6 +52,7 @@ type App struct {
 	Now     func() time.Time
 	IsTTY   func() bool
 
+	runnerTask    bool
 	warnedRepoURL bool
 	in            *bufio.Reader // shared reader over Stdin for prompts
 	args          []string      // the command line after the program name
@@ -75,10 +77,10 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	app := &App{
 		Prog: prog, Stdin: stdin, Stdout: stdout, Stderr: stderr, Dir: wd, Store: store,
-		HTTP: &http.Client{Timeout: 60 * time.Second}, OpenURL: openBrowser, Sleep: api.RealSleep, Now: time.Now,
+		HTTP: api.NewHTTPClient(60 * time.Second), OpenURL: openBrowser, Sleep: api.RealSleep, Now: time.Now,
 		IsTTY: func() bool { return isTerminal(os.Stdin) },
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var args []string
 	if len(argv) > 1 {
@@ -100,6 +102,7 @@ type command struct {
 
 func commands() []command {
 	return []command{
+		{"runner", "Run workflow agents with your local Codex or Antigravity subscription", (*App).cmdRunner},
 		{"login", "Sign in from this machine (browser device flow)", (*App).cmdLogin},
 		{"logout", "Remove stored credentials and revoke the API key", (*App).cmdLogout},
 		{"whoami", "Show the signed-in account", (*App).cmdWhoami},
@@ -195,9 +198,19 @@ func (a *App) flags(name, usage string) *flag.FlagSet {
 }
 
 // parseFlags parses flags that may appear before or after positionals.
+// Tokens after the first POSIX "--" terminator are always treated as positional
+// arguments and are never re-parsed as flags.
 func parseFlags(fs *flag.FlagSet, args []string) error {
+	var afterDash []string
+	for i, a := range args {
+		if a == "--" {
+			afterDash = args[i+1:]
+			args = args[:i]
+			break
+		}
+	}
 	var pos []string
-	for {
+	for len(args) > 0 {
 		if err := fs.Parse(args); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return err
@@ -208,13 +221,10 @@ func parseFlags(fs *flag.FlagSet, args []string) error {
 		if len(rest) == 0 {
 			break
 		}
-		if rest[0] == "--" {
-			pos = append(pos, rest[1:]...)
-			break
-		}
 		pos = append(pos, rest[0])
 		args = rest[1:]
 	}
+	pos = append(pos, afterDash...)
 	return fs.Parse(append([]string{"--"}, pos...))
 }
 
@@ -271,7 +281,12 @@ func (a *App) apiURL(flagVal string, cfg *project.Config) (string, error) {
 
 func (a *App) appURL(cfg *project.Config) string {
 	if v := os.Getenv(EnvAppURL); v != "" {
-		return api.NormalizeURL(v)
+		norm := api.NormalizeURL(v)
+		if err := api.ValidateBaseURL(norm); err != nil {
+			fmt.Fprintf(a.Stderr, "warning: ignoring invalid %s %q (%v); using %s\n", EnvAppURL, v, err, api.DefaultAppURL)
+			return api.DefaultAppURL
+		}
+		return norm
 	}
 	// A committed app_url only decides where links point, but links are
 	// where people sign in, so a repo may only name the default app.
@@ -408,18 +423,51 @@ func parseTools(v string) ([]string, error) {
 
 var editorSchemes = map[string]bool{"vscode": true, "vscode-insiders": true, "cursor": true, "windsurf": true, "vscodium": true}
 
-// openBrowser opens http(s) URLs and editor deep links with the OS handler.
-func openBrowser(u string) error {
-	if strings.ContainsAny(u, " \t\r\n\"'`|&;<>,") {
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// validateBrowserURL checks that u is a safe http(s) URL or OrchestrAI editor
+// deep link suitable for passing to the OS URL handler.
+func validateBrowserURL(u string) error {
+	for i := 0; i < len(u); i++ {
+		c := u[i]
+		if c < 0x20 || c == 0x7f {
+			return fmt.Errorf("refusing to open malformed URL %q", u)
+		}
+		if c == '%' {
+			if i+2 >= len(u) || !isHexDigit(u[i+1]) || !isHexDigit(u[i+2]) {
+				return fmt.Errorf("refusing to open URL with unescaped percent %q", u)
+			}
+		}
+	}
+	if strings.ContainsAny(u, " \t\r\n\"'`$|;<>") {
 		return fmt.Errorf("refusing to open malformed URL %q", u)
 	}
 	parsed, err := url.Parse(u)
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Host == "" || parsed.User != nil {
 		return fmt.Errorf("refusing to open %q", u)
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "http" && scheme != "https" && !editorSchemes[scheme] {
 		return fmt.Errorf("refusing to open %q", u)
+	}
+	if editorSchemes[scheme] && !strings.EqualFold(parsed.Host, ExtensionID) {
+		return fmt.Errorf("refusing to open editor deep link for unexpected extension %q", parsed.Host)
+	}
+	if scheme == "http" {
+		host := strings.ToLower(parsed.Hostname())
+		if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+			return fmt.Errorf("refusing to open non-localhost plain http URL %q", u)
+		}
+	}
+	return nil
+}
+
+// openBrowser opens http(s) URLs and editor deep links with the OS handler.
+func openBrowser(u string) error {
+	if err := validateBrowserURL(u); err != nil {
+		return err
 	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {

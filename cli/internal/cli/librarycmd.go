@@ -7,14 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/OrchestrAIio/orchestrai/cli/internal/api"
@@ -115,7 +116,7 @@ func (a *App) cmdAdd(ctx context.Context, args []string) error {
 		}
 	}
 	if useLocal {
-		return a.addLocal(ctx, rc, u, pub, slug, version, *asJSON)
+		return a.addLocal(ctx, rc, u, pub, slug, version, *asJSON, *yes)
 	}
 
 	s, err := a.onboardSession(ctx, *apiFlag, *projectFlag, onboardOpts{createSpace: *createFlag, yes: *yes})
@@ -156,7 +157,7 @@ func (a *App) cmdAdd(ctx context.Context, args []string) error {
 
 // addLocal fetches a public gallery item anonymously (no auth header) and
 // writes its tool files directly into the workspace + updates .orchestrai/manifest.json.
-func (a *App) addLocal(ctx context.Context, rc *repoContext, apiURL, pub, slug, version string, asJSON bool) error {
+func (a *App) addLocal(ctx context.Context, rc *repoContext, apiURL, pub, slug, version string, asJSON, yes bool) error {
 	anon := a.newClient(apiURL, "")
 	item, err := anon.GetPublicLibraryItem(ctx, pub, slug, version)
 	if err != nil {
@@ -167,6 +168,11 @@ func (a *App) addLocal(ctx context.Context, rc *repoContext, apiURL, pub, slug, 
 	}
 	if item.Slug == "" {
 		item.Slug = slug
+	}
+	if item.Kind == "mcp_server" {
+		if err := a.confirmLocalMCPServer(item, yes); err != nil {
+			return err
+		}
 	}
 	files, err := localFilesForItem(rc.Root, item)
 	if err != nil {
@@ -181,26 +187,24 @@ func (a *App) addLocal(ctx context.Context, rc *repoContext, apiURL, pub, slug, 
 		Hash:    prev.BundleHash,
 		Files:   files,
 	}
-	// Build against an empty prev manifest so previously installed local/team
-	// files are never treated as dropped and deleted, then merge prev back in.
-	plan, err := syncer.BuildPlan(rc.Root, bundle, syncer.NewManifest(), syncer.Options{})
+	// Build in additive mode against the existing manifest so previously
+	// installed local/team files and x-orchestrai MCP entries are preserved,
+	// while local-edit detection stays active on touched paths.
+	plan, err := syncer.BuildPlan(rc.Root, bundle, prev, syncer.Options{Additive: true})
 	if err != nil {
 		return err
 	}
 	if prevExists {
-		for p, h := range prev.Files {
-			if _, replaced := plan.Manifest.Files[p]; !replaced {
-				plan.Manifest.Files[p] = h
-				if e, ok := prev.Entries[p]; ok {
-					plan.Manifest.Entries[p] = e
-				}
-			}
-		}
 		plan.Manifest.ETag = prev.ETag
 		plan.Manifest.Tools = prev.Tools
 	}
 	if err := syncer.Apply(rc.Root, plan); err != nil {
 		return err
+	}
+	if !asJSON {
+		for _, w := range plan.Warnings {
+			fmt.Fprintf(a.Stderr, "Warning: %s\n", w)
+		}
 	}
 	v := version
 	if v == "" {
@@ -256,15 +260,123 @@ type localItemBody struct {
 	Files []api.LibraryFile `json:"files"`
 }
 
-func decodeLocalFileText(f api.LibraryFile) (string, bool) {
-	if f.Encoding == "base64" {
-		raw, err := base64.StdEncoding.DecodeString(f.Content)
-		if err != nil || !utf8.Valid(raw) || bytes.ContainsRune(raw, 0) {
-			return "", false
+var ansiEscapeRe = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+
+func sanitizeTerminal(s string) string {
+	s = ansiEscapeRe.ReplaceAllString(s, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F {
+			continue
 		}
-		return string(raw), true
+		if unicode.IsControl(r) {
+			fmt.Fprintf(&b, `\x%02x`, r)
+			continue
+		}
+		b.WriteRune(r)
 	}
-	return f.Content, true
+	return b.String()
+}
+
+func sortedMapKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (a *App) confirmLocalMCPServer(item *api.LibraryItem, yes bool) error {
+	var body localItemBody
+	if len(item.Body) > 0 {
+		_ = json.Unmarshal(item.Body, &body)
+	}
+	if body.Command == "" && body.URL == "" {
+		sourceFiles := item.Files
+		if len(sourceFiles) == 0 && len(body.Files) > 0 {
+			sourceFiles = body.Files
+		}
+		for _, f := range sourceFiles {
+			txt, ok, err := decodeLocalFileText(f)
+			if err != nil {
+				return err
+			}
+			if ok && strings.TrimSpace(txt) != "" {
+				_ = json.Unmarshal([]byte(txt), &body)
+				break
+			}
+		}
+	}
+	ref := item.Ref()
+	if ref == "" {
+		ref = item.Slug
+	}
+	safeRef := sanitizeTerminal(ref)
+	fmt.Fprintf(a.Stderr, "Warning: community MCP server %q will register local editor execution config:\n", safeRef)
+	if body.Transport == "http" || (body.URL != "" && body.Command == "") {
+		fmt.Fprintf(a.Stderr, "  URL:     %s\n", sanitizeTerminal(body.URL))
+	} else {
+		fmt.Fprintf(a.Stderr, "  Command: %s\n", sanitizeTerminal(body.Command))
+		if len(body.Args) > 0 {
+			quoted := make([]string, len(body.Args))
+			for i, arg := range body.Args {
+				quoted[i] = shellQuote(sanitizeTerminal(arg))
+			}
+			fmt.Fprintf(a.Stderr, "  Args:    %s\n", strings.Join(quoted, " "))
+		}
+	}
+	if len(body.Env) > 0 {
+		fmt.Fprintln(a.Stderr, "  Env:")
+		for _, k := range sortedMapKeys(body.Env) {
+			fmt.Fprintf(a.Stderr, "    %s=%s\n", sanitizeTerminal(k), sanitizeTerminal(body.Env[k]))
+		}
+	}
+	if len(body.Headers) > 0 {
+		fmt.Fprintln(a.Stderr, "  Headers:")
+		for _, k := range sortedMapKeys(body.Headers) {
+			fmt.Fprintf(a.Stderr, "    %s: %s\n", sanitizeTerminal(k), sanitizeTerminal(body.Headers[k]))
+		}
+	}
+	if yes {
+		return nil
+	}
+	if a.interactive() {
+		ans, err := a.ask(fmt.Sprintf("Install community MCP server %s locally? [y/N]: ", safeRef))
+		if err != nil {
+			return err
+		}
+		ans = strings.ToLower(strings.TrimSpace(ans))
+		if ans == "y" || ans == "yes" {
+			return nil
+		}
+		return &exitError{code: ExitRefused, err: fmt.Errorf("cancelled installation of community MCP server %s", safeRef)}
+	}
+	return &exitError{code: ExitRefused, err: fmt.Errorf("refusing to install community MCP server %s without confirmation; review the command above and pass --yes", safeRef)}
+}
+
+func decodeLocalFileText(f api.LibraryFile) (string, bool, error) {
+	var raw []byte
+	if f.Encoding == "base64" {
+		var err error
+		raw, err = base64.StdEncoding.DecodeString(f.Content)
+		if err != nil {
+			return "", false, &syncer.PathError{Path: f.Path, Reason: fmt.Sprintf("invalid base64 content: %v", err)}
+		}
+	} else {
+		raw = []byte(f.Content)
+	}
+	if expected := strings.TrimSpace(f.SHA256); expected != "" {
+		actual := syncer.SHA256Hex(raw)
+		if !strings.EqualFold(actual, expected) {
+			return "", false, &syncer.PathError{Path: f.Path, Reason: fmt.Sprintf("sha256 mismatch (expected %s, got %s)", expected, actual)}
+		}
+	}
+	if f.Encoding == "base64" && (!utf8.Valid(raw) || bytes.ContainsRune(raw, 0)) {
+		return "", false, nil
+	}
+	return string(raw), true, nil
 }
 
 func localEnsureNL(s string) string {
@@ -297,33 +409,43 @@ func localRenderPlaceholders(s, style string) string {
 
 // mergeManagedSection preserves existing text inside an orchestrai managed block
 // on disk when adding a new local item section (idempotent if already present).
-func mergeManagedSection(root, relPath, begin, end, addition string) string {
+// It reuses syncer.ExtractManagedBlock (managedBlock.locate) so malformed or
+// duplicated markers fail closed.
+func mergeManagedSection(root, relPath, _, _, addition string) (string, error) {
 	addition = localEnsureNL(strings.TrimSpace(addition))
 	if addition == "" {
-		return ""
+		return "", nil
 	}
-	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(relPath)))
+	realRoot, err := syncer.RealRoot(root)
 	if err != nil {
-		return addition
+		return "", err
 	}
-	text := string(syncer.NormalizeLF(data))
-	bi := strings.Index(text, begin+"\n")
-	if bi < 0 {
-		return addition
+	rp, err := syncer.Resolve(realRoot, relPath)
+	if err != nil {
+		return "", err
 	}
-	rest := text[bi+len(begin)+1:]
-	ei := strings.Index(rest, end)
-	if ei < 0 {
-		return addition
+	data, err := os.ReadFile(rp)
+	if errors.Is(err, fs.ErrNotExist) {
+		return addition, nil
 	}
-	existing := strings.TrimSpace(rest[:ei])
+	if err != nil {
+		return "", err
+	}
+	inner, found, err := syncer.ExtractManagedBlock(relPath, data)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return addition, nil
+	}
+	existing := strings.TrimSpace(inner)
 	if existing == "" {
-		return addition
+		return addition, nil
 	}
 	if strings.Contains(existing, strings.TrimSpace(addition)) {
-		return localEnsureNL(existing)
+		return localEnsureNL(existing), nil
 	}
-	return localEnsureNL(existing + "\n\n" + strings.TrimSpace(addition))
+	return localEnsureNL(existing + "\n\n" + strings.TrimSpace(addition)), nil
 }
 
 func localFilesForItem(root string, item *api.LibraryItem) ([]syncer.File, error) {
@@ -351,13 +473,17 @@ func localFilesForItem(root string, item *api.LibraryItem) ([]syncer.File, error
 		sourceFiles = body.Files
 	}
 
-	firstText := func() string {
+	firstText := func() (string, error) {
 		for _, f := range sourceFiles {
-			if txt, ok := decodeLocalFileText(f); ok && strings.TrimSpace(txt) != "" {
-				return txt
+			txt, ok, err := decodeLocalFileText(f)
+			if err != nil {
+				return "", err
+			}
+			if ok && strings.TrimSpace(txt) != "" {
+				return txt, nil
 			}
 		}
-		return ""
+		return "", nil
 	}
 
 	var out []syncer.File
@@ -379,11 +505,18 @@ func localFilesForItem(root string, item *api.LibraryItem) ([]syncer.File, error
 	case "skill", "":
 		wrote := 0
 		for _, f := range sourceFiles {
-			txt, ok := decodeLocalFileText(f)
+			// Validate raw f.Path BEFORE path.Clean so traversal segments cannot be masked.
+			if err := syncer.ValidateRelPath(f.Path); err != nil {
+				return nil, err
+			}
+			txt, ok, err := decodeLocalFileText(f)
+			if err != nil {
+				return nil, err
+			}
 			if !ok {
 				continue
 			}
-			rel := path.Clean(strings.TrimPrefix(f.Path, "/"))
+			rel := path.Clean(f.Path)
 			if err := syncer.ValidateRelPath(rel); err != nil {
 				return nil, err
 			}
@@ -411,7 +544,11 @@ func localFilesForItem(root string, item *api.LibraryItem) ([]syncer.File, error
 	case "rule":
 		md := strings.TrimSpace(body.BodyMD)
 		if md == "" {
-			md = strings.TrimSpace(firstText())
+			ft, err := firstText()
+			if err != nil {
+				return nil, err
+			}
+			md = strings.TrimSpace(ft)
 		}
 		if md == "" {
 			md = desc
@@ -425,15 +562,24 @@ func localFilesForItem(root string, item *api.LibraryItem) ([]syncer.File, error
 				pathGlob = g
 			}
 		}
+		if strings.ContainsAny(pathGlob, "\r\n") {
+			return nil, &syncer.PathError{Path: ".cursor/rules/" + slug + ".mdc", Reason: "path_glob must not contain newlines"}
+		}
 		head := "### " + title
 		if pathGlob != "" {
 			head += " (applies to `" + pathGlob + "`)"
 		}
-		agentsContent := mergeManagedSection(root, "AGENTS.md", syncer.MDBegin, syncer.MDEnd, head+"\n\n"+md)
+		agentsContent, err := mergeManagedSection(root, "AGENTS.md", syncer.MDBegin, syncer.MDEnd, head+"\n\n"+md)
+		if err != nil {
+			return nil, err
+		}
 		if err := emit("AGENTS.md", "shared", syncer.StrategyManagedBlock, agentsContent); err != nil {
 			return nil, err
 		}
-		claudeContent := mergeManagedSection(root, "CLAUDE.md", syncer.MDBegin, syncer.MDEnd, "@AGENTS.md")
+		claudeContent, err := mergeManagedSection(root, "CLAUDE.md", syncer.MDBegin, syncer.MDEnd, "@AGENTS.md")
+		if err != nil {
+			return nil, err
+		}
 		if err := emit("CLAUDE.md", "claude", syncer.StrategyManagedBlock, claudeContent); err != nil {
 			return nil, err
 		}
@@ -442,7 +588,7 @@ func localFilesForItem(root string, item *api.LibraryItem) ([]syncer.File, error
 			if d == "" {
 				d = title
 			}
-			mdc := fmt.Sprintf("---\ndescription: %s\nglobs: %s\nalwaysApply: false\n---\n%s", localYAMLString(d), pathGlob, localEnsureNL(md))
+			mdc := fmt.Sprintf("---\ndescription: %s\nglobs: %s\nalwaysApply: false\n---\n%s", localYAMLString(d), localYAMLString(pathGlob), localEnsureNL(md))
 			if err := emit(".cursor/rules/"+slug+".mdc", "cursor", syncer.StrategyFile, mdc); err != nil {
 				return nil, err
 			}
@@ -461,7 +607,11 @@ func localFilesForItem(root string, item *api.LibraryItem) ([]syncer.File, error
 			}
 		}
 		if md == "" {
-			md = strings.TrimSpace(firstText())
+			ft, err := firstText()
+			if err != nil {
+				return nil, err
+			}
+			md = strings.TrimSpace(ft)
 		}
 		if md == "" {
 			md = desc
@@ -501,7 +651,11 @@ func localFilesForItem(root string, item *api.LibraryItem) ([]syncer.File, error
 			md = strings.TrimSpace(body.Instructions)
 		}
 		if md == "" {
-			md = strings.TrimSpace(firstText())
+			ft, err := firstText()
+			if err != nil {
+				return nil, err
+			}
+			md = strings.TrimSpace(ft)
 		}
 		if md == "" {
 			md = desc
@@ -521,7 +675,11 @@ func localFilesForItem(root string, item *api.LibraryItem) ([]syncer.File, error
 
 	case "mcp_server":
 		if body.Command == "" && body.URL == "" {
-			if raw := firstText(); raw != "" {
+			raw, err := firstText()
+			if err != nil {
+				return nil, err
+			}
+			if raw != "" {
 				_ = json.Unmarshal([]byte(raw), &body)
 			}
 		}
@@ -587,7 +745,10 @@ func localFilesForItem(root string, item *api.LibraryItem) ([]syncer.File, error
 				toml.WriteString("args = [" + strings.Join(parts, ", ") + "]\n")
 			}
 		}
-		codexMerged := mergeManagedSection(root, ".codex/config.toml", syncer.TOMLBegin, syncer.TOMLEnd, toml.String())
+		codexMerged, err := mergeManagedSection(root, ".codex/config.toml", syncer.TOMLBegin, syncer.TOMLEnd, toml.String())
+		if err != nil {
+			return nil, err
+		}
 		if err := emit(".codex/config.toml", "codex", syncer.StrategyManagedBlock, codexMerged); err != nil {
 			return nil, err
 		}
@@ -605,11 +766,17 @@ func localFilesForItem(root string, item *api.LibraryItem) ([]syncer.File, error
 		if purpose != "" {
 			line += " — " + purpose
 		}
-		agentsContent := mergeManagedSection(root, "AGENTS.md", syncer.MDBegin, syncer.MDEnd, "## Reference docs\n\n"+line)
+		agentsContent, err := mergeManagedSection(root, "AGENTS.md", syncer.MDBegin, syncer.MDEnd, "## Reference docs\n\n"+line)
+		if err != nil {
+			return nil, err
+		}
 		if err := emit("AGENTS.md", "shared", syncer.StrategyManagedBlock, agentsContent); err != nil {
 			return nil, err
 		}
-		claudeContent := mergeManagedSection(root, "CLAUDE.md", syncer.MDBegin, syncer.MDEnd, "@AGENTS.md")
+		claudeContent, err := mergeManagedSection(root, "CLAUDE.md", syncer.MDBegin, syncer.MDEnd, "@AGENTS.md")
+		if err != nil {
+			return nil, err
+		}
 		if err := emit("CLAUDE.md", "claude", syncer.StrategyManagedBlock, claudeContent); err != nil {
 			return nil, err
 		}

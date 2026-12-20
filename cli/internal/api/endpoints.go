@@ -70,22 +70,37 @@ type APIKeyInfo struct {
 	KeyPrefix string `json:"key_prefix"`
 }
 
+// RevokeAPIKeyByID revokes a specific API key by its exact server ID.
+func (c *Client) RevokeAPIKeyByID(ctx context.Context, keyID string) error {
+	if keyID == "" {
+		return fmt.Errorf("API key ID is empty")
+	}
+	return c.JSON(ctx, Request{Method: http.MethodDelete, Path: "/api/v1/api-keys/" + PathEscape(keyID)}, nil)
+}
+
 // RevokeAPIKey revokes the key whose 12-char prefix matches apiKey.
 func (c *Client) RevokeAPIKey(ctx context.Context, apiKey string) error {
 	if len(apiKey) < 12 {
 		return fmt.Errorf("API key too short to identify")
 	}
-	var keys []APIKeyInfo
-	if err := c.JSON(ctx, Request{Method: http.MethodGet, Path: "/api/v1/api-keys", Query: url.Values{"limit": {"100"}}}, &keys); err != nil {
-		return err
-	}
 	prefix := apiKey[:12]
-	for _, k := range keys {
-		if k.KeyPrefix == prefix {
-			return c.JSON(ctx, Request{Method: http.MethodDelete, Path: "/api/v1/api-keys/" + PathEscape(k.ID)}, nil)
+	const pageSize = 100
+	for offset := 0; offset < 10000; offset += pageSize {
+		var keys []APIKeyInfo
+		q := url.Values{"limit": {strconv.Itoa(pageSize)}, "offset": {strconv.Itoa(offset)}}
+		if err := c.JSON(ctx, Request{Method: http.MethodGet, Path: "/api/v1/api-keys", Query: q}, &keys); err != nil {
+			return err
+		}
+		for _, k := range keys {
+			if k.KeyPrefix == prefix {
+				return c.JSON(ctx, Request{Method: http.MethodDelete, Path: "/api/v1/api-keys/" + PathEscape(k.ID)}, nil)
+			}
+		}
+		if len(keys) < pageSize {
+			break
 		}
 	}
-	return fmt.Errorf("key %s… not found among active API keys", prefix)
+	return fmt.Errorf("current API key not found among active API keys")
 }
 
 // FetchBundle GETs the compiled context bundle. etag is sent as
@@ -294,9 +309,33 @@ func (c *Client) AddMessage(ctx context.Context, projectID, conversationID, role
 	return &out, err
 }
 
+// ChatModels lets clients check support before an older server silently
+// ignores model_id and starts a run with the default model.
+type ChatModels struct {
+	PerMessage bool `json:"per_message_model"`
+	Models     []struct {
+		ID         string   `json:"id"`
+		Allowed    bool     `json:"allowed"`
+		Efforts    []string `json:"efforts"`
+		Multiplier string   `json:"multiplier"`
+	} `json:"models"`
+}
+
+func (c *Client) ChatModels(ctx context.Context, projectID string) (ChatModels, error) {
+	var out ChatModels
+	err := c.JSON(ctx, Request{Method: http.MethodGet, Path: "/api/v1/models", Query: url.Values{"project_id": {projectID}}}, &out)
+	return out, err
+}
+
 // SendChat POSTs /projects/:id/chat/message (202 Accepted; the reply streams over /ws).
-func (c *Client) SendChat(ctx context.Context, projectID, conversationID, message string, history []map[string]string) error {
+func (c *Client) SendChat(ctx context.Context, projectID, conversationID, message, modelID, effort string, history []map[string]string) error {
 	body := map[string]any{"message": message, "conversation_id": conversationID}
+	if effort != "" {
+		body["effort"] = effort
+	}
+	if modelID != "" {
+		body["model_id"] = modelID
+	}
 	if len(history) > 0 {
 		body["conversation_history"] = history
 	}

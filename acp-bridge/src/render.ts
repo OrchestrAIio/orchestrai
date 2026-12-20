@@ -257,13 +257,28 @@ export function messageToUpdates(msg: ChatMessage, ctx: RenderContext): SessionU
   }
 }
 
+export const MAX_ATTACHMENTS = 5;
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+export type PromptAttachmentError = 'too_many_attachments' | 'attachments_too_large' | 'invalid_base64';
+
 /** ACP prompt blocks → message text + attachments for POST /chat/message. */
-export function promptToMessage(blocks: ContentBlock[]): {
+export function promptToMessage(
+  blocks: ContentBlock[],
+  opts: { maxAttachments?: number; maxAttachmentBytes?: number } = {},
+): {
   text: string;
   attachments: Array<{ name: string; mime_type: string; size_bytes: number; content_base64: string }>;
+  attachmentError?: PromptAttachmentError;
 } {
+  const maxAttachments = opts.maxAttachments ?? MAX_ATTACHMENTS;
+  const maxAttachmentBytes = opts.maxAttachmentBytes ?? MAX_ATTACHMENT_BYTES;
   const parts: string[] = [];
   const attachments: Array<{ name: string; mime_type: string; size_bytes: number; content_base64: string }> = [];
+  let attachmentCount = 0;
+  let totalBytes = 0;
+  let attachmentError: PromptAttachmentError | undefined;
   for (const block of blocks) {
     switch (block.type) {
       case 'text':
@@ -275,15 +290,54 @@ export function promptToMessage(blocks: ContentBlock[]): {
       case 'resource': {
         const res = block.resource as Record<string, unknown>;
         const uri = str(res.uri);
-        const name = uri ? decodeURIComponent(uri.split('/').pop() || 'context') : 'context';
+        const rawName = uri ? uri.split('/').pop() || 'context' : 'context';
+        let name = rawName;
+        try {
+          name = decodeURIComponent(rawName);
+        } catch {
+          name = rawName;
+        }
         const mime = str(res.mimeType) || 'text/plain';
         if (typeof res.text === 'string') {
+          attachmentCount += 1;
+          if (attachmentCount > maxAttachments) {
+            attachmentError ??= 'too_many_attachments';
+            break;
+          }
+          const byteLen = Buffer.byteLength(res.text, 'utf8');
+          if (totalBytes + byteLen > maxAttachmentBytes) {
+            attachmentError ??= 'attachments_too_large';
+            break;
+          }
           const bytes = Buffer.from(res.text, 'utf8');
+          totalBytes += bytes.length;
           attachments.push({ name, mime_type: mime, size_bytes: bytes.length, content_base64: bytes.toString('base64') });
           parts.push(`(attached ${name})`);
         } else if (typeof res.blob === 'string') {
-          const size = Buffer.from(res.blob, 'base64').length;
-          attachments.push({ name, mime_type: mime, size_bytes: size, content_base64: res.blob });
+          attachmentCount += 1;
+          if (attachmentCount > maxAttachments) {
+            attachmentError ??= 'too_many_attachments';
+            break;
+          }
+          const encoded = res.blob.trim();
+          const remaining = maxAttachmentBytes - totalBytes;
+          const maxEncodedLen = Math.ceil(remaining / 3) * 4;
+          if (encoded.length > maxEncodedLen) {
+            attachmentError ??= 'attachments_too_large';
+            break;
+          }
+          if (encoded.length > 0 && !BASE64_RE.test(encoded)) {
+            attachmentError ??= 'invalid_base64';
+            break;
+          }
+          const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
+          const decodedSize = encoded.length === 0 ? 0 : (encoded.length / 4) * 3 - padding;
+          if (totalBytes + decodedSize > maxAttachmentBytes) {
+            attachmentError ??= 'attachments_too_large';
+            break;
+          }
+          totalBytes += decodedSize;
+          attachments.push({ name, mime_type: mime, size_bytes: decodedSize, content_base64: encoded });
           parts.push(`(attached ${name})`);
         }
         break;
@@ -293,5 +347,5 @@ export function promptToMessage(blocks: ContentBlock[]): {
         break;
     }
   }
-  return { text: parts.join('\n').trim(), attachments };
+  return attachmentError ? { text: parts.join('\n').trim(), attachments, attachmentError } : { text: parts.join('\n').trim(), attachments };
 }

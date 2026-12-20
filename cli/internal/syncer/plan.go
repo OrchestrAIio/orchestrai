@@ -56,6 +56,14 @@ type Options struct {
 	// Shared files (AGENTS.md and other tool-agnostic targets) are always
 	// included.
 	Tools []string
+	// Additive preserves previously managed paths not present in the bundle
+	// (no dropped-file removal) and preserves existing OrchestrAI-owned JSON
+	// entries not listed in the incoming bundle (used by `add --local`).
+	Additive bool
+}
+
+func collisionKey(p string) string {
+	return strings.ToLower(filepath.ToSlash(filepath.Clean(p)))
 }
 
 func (o Options) selected(tool string) bool {
@@ -141,7 +149,7 @@ func BuildPlan(root string, b *Bundle, prev *Manifest, opts Options) (*Plan, err
 			carry(f.Path)
 			continue
 		}
-		strat, err := strategyFor(f.Strategy, f.Path)
+		strat, err := strategyForWithOpts(f.Strategy, f.Path, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -149,10 +157,11 @@ func BuildPlan(root string, b *Bundle, prev *Manifest, opts Options) (*Plan, err
 		if err != nil {
 			return nil, err
 		}
-		if other, dup := realOwner[rp]; dup {
-			return nil, &PathError{Path: f.Path, Reason: "resolves to the same file as " + other + " (symlink); only one of them can be managed"}
+		ownerKey := collisionKey(rp)
+		if other, dup := realOwner[ownerKey]; dup {
+			return nil, &PathError{Path: f.Path, Reason: "resolves to the same file as " + other + " (case or symlink collision); only one of them can be managed"}
 		}
-		realOwner[rp] = f.Path
+		realOwner[ownerKey] = f.Path
 		cur, exists, err := readIfExists(rp)
 		if err != nil {
 			return nil, err
@@ -197,6 +206,10 @@ func BuildPlan(root string, b *Bundle, prev *Manifest, opts Options) (*Plan, err
 	}
 	sort.Strings(dropped)
 	for _, p := range dropped {
+		if opts.Additive {
+			carry(p)
+			continue
+		}
 		entry := prev.Entries[p]
 		if !opts.selected(entry.Tool) {
 			carry(p)
@@ -207,7 +220,7 @@ func BuildPlan(root string, b *Bundle, prev *Manifest, opts Options) (*Plan, err
 			plan.Warnings = append(plan.Warnings, fmt.Sprintf("%s: no longer in the team bundle; not removed (%v)", p, err))
 			continue
 		}
-		if _, dup := realOwner[rp]; dup {
+		if _, dup := realOwner[collisionKey(rp)]; dup {
 			continue
 		}
 		cur, exists, err := readIfExists(rp)
@@ -265,21 +278,37 @@ func Apply(root string, plan *Plan) error {
 		return err
 	}
 	for _, c := range plan.Pending() {
+		// Re-validate path safety at Apply time to close symlink/TOCTOU races since BuildPlan.
+		rp, err := Resolve(realRoot, c.Path)
+		if err != nil {
+			return err
+		}
 		switch c.Action {
 		case ActDelete:
-			if err := os.Remove(c.RealPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if fi, lerr := os.Lstat(rp); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
+				return &PathError{Path: c.Path, Reason: "symlink appeared before delete"}
+			}
+			if err := os.Remove(rp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return fmt.Errorf("remove %s: %w", c.Path, err)
 			}
-			removeEmptyParents(realRoot, filepath.Dir(c.RealPath))
+			removeEmptyParents(realRoot, filepath.Dir(rp))
 		case ActCreate, ActUpdate:
-			if err := os.MkdirAll(filepath.Dir(c.RealPath), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(rp), 0o755); err != nil {
 				return fmt.Errorf("create directory for %s: %w", c.Path, err)
 			}
+			// Re-verify after MkdirAll so no intermediate directory became a symlink.
+			rp, err = Resolve(realRoot, c.Path)
+			if err != nil {
+				return err
+			}
 			mode := fs.FileMode(0o644)
-			if fi, err := os.Stat(c.RealPath); err == nil {
+			if fi, lerr := os.Lstat(rp); lerr == nil {
+				if fi.Mode()&fs.ModeSymlink != 0 {
+					return &PathError{Path: c.Path, Reason: "symlink appeared before write"}
+				}
 				mode = fi.Mode().Perm()
 			}
-			if err := writeAtomic(c.RealPath, c.After, mode); err != nil {
+			if err := writeAtomic(rp, c.After, mode); err != nil {
 				return fmt.Errorf("write %s: %w", c.Path, err)
 			}
 		}

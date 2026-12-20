@@ -13,7 +13,10 @@ const OwnershipKey = "x-orchestrai"
 var serverContainers = []string{"mcpServers", "servers"}
 
 // jsonMerge owns only the server entries flagged "x-orchestrai": true.
-type jsonMerge struct{ path string }
+type jsonMerge struct {
+	path     string
+	additive bool // when true, preserve existing x-orchestrai entries not present in desired
+}
 
 func isOurs(v any) bool {
 	o, ok := v.(*object)
@@ -88,9 +91,11 @@ func (j jsonMerge) Apply(existing []byte, exists bool, content string) ([]byte, 
 			ec = newObject()
 			cur.set(k, ec)
 		}
-		for _, name := range append([]string(nil), ec.keys...) {
-			if _, keep := dc.get(name); !keep && isOurs(ec.vals[name]) {
-				ec.del(name)
+		if !j.additive {
+			for _, name := range append([]string(nil), ec.keys...) {
+				if _, keep := dc.get(name); !keep && isOurs(ec.vals[name]) {
+					ec.del(name)
+				}
 			}
 		}
 		for _, name := range dc.keys {

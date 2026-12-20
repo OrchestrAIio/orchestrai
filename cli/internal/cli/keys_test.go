@@ -14,7 +14,7 @@ import (
 
 func TestDetectLocalLLMKeysMasksSecrets(t *testing.T) {
 	env := map[string]string{
-		"ANTHROPIC_API_KEY": "sk-ant-api03-secretvalue1234",
+		"ANTHROPIC_API_KEY": "example-secretvalue1234",
 		"GEMINI_API_KEY":    "AIzaSySecretGoogleKey9876",
 		"OPENAI_API_KEY":    "short",
 	}
@@ -53,7 +53,7 @@ func TestCmdKeysStatusAndOpen(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-api03-secretvalue1234")
+	t.Setenv("ANTHROPIC_API_KEY", "example-secretvalue1234")
 	t.Setenv("MOONSHOT_API_KEY", "sk-moonshot-testkey-5678")
 	t.Setenv(creds.EnvAPIKey, "ork_test_key_1234567890")
 	t.Setenv(creds.EnvAPIURL, srv.URL)

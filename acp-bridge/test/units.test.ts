@@ -7,10 +7,11 @@ import { resolveApiKey } from '../src/auth.js';
 import { billingDenialFrom, billingMessage, formatLimit } from '../src/billing.js';
 import { loadConfig } from '../src/config.js';
 import { CredentialStore, linuxSecretTool, macKeychain, type CommandRunner, type KeychainBackend, type StoredCredential } from '../src/credentials.js';
-import { DeviceFlowError, pollDeviceAuthorization, stableDeviceName, startDeviceAuthorization } from '../src/device-flow.js';
+import { DeviceFlowError, isAllowedVerificationUrl, pollDeviceAuthorization, stableDeviceName, startDeviceAuthorization } from '../src/device-flow.js';
 import { silentLogger } from '../src/log.js';
 import { interactionText, messageToUpdates, promptToMessage } from '../src/render.js';
 import { encodeSessionId, parseSessionId, SessionIndex } from '../src/session-ids.js';
+import { StreamHub, type WebSocketLike } from '../src/stream.js';
 import { tempDir, testConfig } from './helpers/harness.js';
 
 let tmp: { dir: string; cleanup: () => void };
@@ -36,6 +37,8 @@ describe('config', () => {
     assert.throws(() => loadConfig({ ORCHESTRAI_API_KEY: 'sk-123' }), /ork_/);
     assert.throws(() => loadConfig({ ORCHESTRAI_API_URL: 'http://evil.example.com' }), /https/);
     assert.equal(loadConfig({ ORCHESTRAI_API_URL: 'http://localhost:8080/' }).apiUrl, 'http://localhost:8080');
+    assert.equal(loadConfig({ ORCHESTRAI_API_URL: 'https://api.example.com/v1?x=1#frag' }).apiUrl, 'https://api.example.com/v1');
+    assert.throws(() => loadConfig({ ORCHESTRAI_API_URL: 'https://user:pass@api.example.com' }), /credentials/);
     assert.equal(loadConfig({ ORCHESTRAI_KEYCHAIN: '0' }).useKeychain, false);
   });
 });
@@ -83,6 +86,7 @@ describe('credentials', () => {
     for (const c of calls) assert.ok(!c.args.some((a) => a.includes('SECRET')), `${c.cmd} argv leaks the secret`);
     assert.match(calls[0]?.stdin ?? '', /-w "SECRET\\"X"/);
     assert.equal(calls[1]?.stdin, 'SECRET2');
+    await assert.rejects(() => macKeychain(run).set('https://a.example', 'SECRET\nadd-generic-password'), /newline/);
   });
 
   it('ORCHESTRAI_API_KEY wins over the stored key', async () => {
@@ -159,6 +163,17 @@ describe('device flow', () => {
     });
     assert.equal(sent.device_name, 'laptop');
   });
+
+  it('pins verification_uri_complete to webUrl/apiUrl origins', () => {
+    assert.equal(
+      isAllowedVerificationUrl('https://app.orchestrai.io/live/connect?code=ABCD', ['https://app.orchestrai.io', 'https://api.orchestrai.io']),
+      true,
+    );
+    assert.equal(
+      isAllowedVerificationUrl('https://evil.example/live/connect?code=ABCD', ['https://app.orchestrai.io', 'https://api.orchestrai.io']),
+      false,
+    );
+  });
 });
 
 describe('api helpers', () => {
@@ -185,6 +200,90 @@ describe('api helpers', () => {
 
   it('reads the user id out of a WS ticket', () => {
     assert.equal(userIdFromTicket(`${Buffer.from('user-1').toString('base64url')}.123.abc`), 'user-1');
+  });
+
+  it('listAllMessages pages backwards via before cursor and returns chronological order', async () => {
+    const urls: string[] = [];
+    const pageNewest = [
+      { id: 'm3', conversation_id: 'c1', role: 'user', content: 'third', created_at: '2026-10-19T10:03:00Z', updated_at: '2026-10-19T10:03:00Z' },
+      { id: 'm4', conversation_id: 'c1', role: 'assistant', content: 'fourth', created_at: '2026-10-19T10:04:00Z', updated_at: '2026-10-19T10:04:00Z' },
+    ];
+    const pageOlder = [
+      { id: 'm1', conversation_id: 'c1', role: 'user', content: 'first', created_at: '2026-10-19T10:01:00Z', updated_at: '2026-10-19T10:01:00Z' },
+      { id: 'm2', conversation_id: 'c1', role: 'assistant', content: 'second', created_at: '2026-10-19T10:02:00Z', updated_at: '2026-10-19T10:02:00Z' },
+    ];
+    const api = new OrchestraiApi('https://x', 'ork_k', 'ua', async (u) => {
+      urls.push(u);
+      const parsed = new URL(u);
+      if (!parsed.searchParams.get('before')) {
+        return new Response(JSON.stringify({ messages: pageNewest, has_earlier: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ messages: pageOlder, has_earlier: false }), { status: 200 });
+    });
+    const all = await api.listAllMessages('p1', 'c1');
+    assert.deepEqual(all.map((m) => m.id), ['m1', 'm2', 'm3', 'm4']);
+    assert.ok(urls[1]?.includes('before=2026-10-19T10%3A03%3A00Z'));
+  });
+
+  it('findConversation uses direct GET and falls back on 405', async () => {
+    const paths: string[] = [];
+    const api = new OrchestraiApi('https://x', 'ork_k', 'ua', async (u) => {
+      const p = new URL(u).pathname;
+      paths.push(p);
+      if (p.endsWith('/conversations/c1')) {
+        return new Response(JSON.stringify({ id: 'c1', project_id: 'p1', title: 'Direct', can_post: true }), { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    });
+    const conv = await api.findConversation('p1', 'c1');
+    assert.equal(conv?.title, 'Direct');
+    assert.deepEqual(paths, ['/api/v1/projects/p1/conversations/c1']);
+  });
+
+  it('StreamHub rejects start() on 4401 and drops permanently closed stream', async () => {
+    const handlers: Record<string, ((...args: unknown[]) => void)[]> = {};
+    let created = 0;
+    const factory = (): WebSocketLike => {
+      created += 1;
+      const ws: WebSocketLike = {
+        readyState: 0,
+        on(ev, cb) {
+          (handlers[ev] ??= []).push(cb as (...args: unknown[]) => void);
+        },
+        send() {},
+        close() {},
+      };
+      queueMicrotask(() => {
+        for (const cb of handlers.close ?? []) cb(4401, Buffer.from('unauthorized'));
+      });
+      return ws;
+    };
+    const api = new OrchestraiApi('https://x', 'ork_k', 'ua', async () =>
+      new Response(JSON.stringify({ ticket: `${Buffer.from('u1').toString('base64url')}.999.sig`, expires_in: 60 }), { status: 200 }),
+    );
+    const hub = new StreamHub(api, silentLogger, 'ua', factory);
+    const s1 = hub.acquire('p1');
+    await assert.rejects(() => s1.start(), /4401/);
+    assert.equal(s1.isClosed, true);
+    const s2 = hub.acquire('p1');
+    assert.notEqual(s2, s1);
+    assert.equal(created, 1);
+
+    // Releasing stale s1 must not decrement/close replacement s2.
+    hub.release('p1', s1);
+    assert.equal(s2.isClosed, false);
+    hub.release('p1', s2);
+    assert.equal(s2.isClosed, true);
+  });
+
+  it('parses text/event-stream SSE responses from /mcp', async () => {
+    const sse = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"projects":[{"id":"p1","name":"Infra","role":"owner"}]}}}\n\n';
+    const api = new OrchestraiApi('https://x', 'ork_k', 'ua', async () =>
+      new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    );
+    const projects = await api.listProjects();
+    assert.equal(projects.length, 1);
+    assert.equal(projects[0]?.id, 'p1');
   });
 });
 
@@ -259,11 +358,36 @@ describe('render', () => {
     const res = promptToMessage([
       { type: 'text', text: 'Review this' },
       { type: 'resource', resource: { uri: 'file:///repo/main.tf', mimeType: 'text/x-terraform', text: 'resource "x" {}' } },
+      { type: 'resource', resource: { uri: 'file:///repo/100%ZZ.txt', mimeType: 'text/plain', text: 'raw' } },
       { type: 'resource_link', name: 'README.md', uri: 'file:///repo/README.md' },
     ]);
-    assert.equal(res.text, 'Review this\n(attached main.tf)\n[README.md](file:///repo/README.md)');
+    assert.equal(res.text, 'Review this\n(attached main.tf)\n(attached 100%ZZ.txt)\n[README.md](file:///repo/README.md)');
     assert.equal(res.attachments[0]?.name, 'main.tf');
+    assert.equal(res.attachments[1]?.name, '100%ZZ.txt');
     assert.equal(Buffer.from(res.attachments[0]?.content_base64 ?? '', 'base64').toString(), 'resource "x" {}');
+
+    const badB64 = promptToMessage([
+      { type: 'resource', resource: { uri: 'file:///a.bin', mimeType: 'application/octet-stream', blob: 'not!valid@base64' } },
+    ]);
+    assert.equal(badB64.attachmentError, 'invalid_base64');
+    assert.equal(badB64.attachments.length, 0);
+
+    const tooBig = promptToMessage(
+      [{ type: 'resource', resource: { uri: 'file:///big.bin', mimeType: 'application/octet-stream', blob: 'AAAA'.repeat(100) } }],
+      { maxAttachmentBytes: 64 },
+    );
+    assert.equal(tooBig.attachmentError, 'attachments_too_large');
+    assert.equal(tooBig.attachments.length, 0);
+
+    const tooMany = promptToMessage(
+      [
+        { type: 'resource', resource: { uri: 'file:///1.txt', text: 'a' } },
+        { type: 'resource', resource: { uri: 'file:///2.txt', text: 'b' } },
+      ],
+      { maxAttachments: 1 },
+    );
+    assert.equal(tooMany.attachmentError, 'too_many_attachments');
+    assert.equal(tooMany.attachments.length, 1);
   });
 });
 

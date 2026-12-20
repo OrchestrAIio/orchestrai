@@ -65,6 +65,7 @@ export class OrchestraiAcpAgent {
   private clientName = 'acp-client';
   private auth: AuthState | null = null;
   private sessions = new Map<string, BridgeSession>();
+  private shuttingDown: Promise<void> | null = null;
 
   constructor(private readonly opts: BridgeOptions) {
     this.store = opts.store ?? createCredentialStore(opts.config, opts.log);
@@ -77,7 +78,7 @@ export class OrchestraiAcpAgent {
       .agent({ name: 'orchestrai' })
       .onConnect((conn) => {
         this.client = conn.client;
-        void conn.closed.finally(() => this.shutdown());
+        void conn.closed.finally(() => void this.shutdown());
       })
       .onRequest('initialize', (ctx) => this.initialize(ctx.params))
       .onRequest('authenticate', (ctx) => this.authenticate(ctx.params.methodId, ctx.signal))
@@ -253,7 +254,14 @@ export class OrchestraiAcpAgent {
     if (cursor) {
       try {
         const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as { p?: unknown; o?: unknown };
-        if (typeof parsed.p === 'number' && typeof parsed.o === 'number' && parsed.p >= 0 && parsed.o >= 0) {
+        if (
+          typeof parsed.p === 'number' &&
+          typeof parsed.o === 'number' &&
+          Number.isSafeInteger(parsed.p) &&
+          Number.isSafeInteger(parsed.o) &&
+          parsed.p >= 0 &&
+          parsed.o >= 0
+        ) {
           state = { p: parsed.p, o: parsed.o };
         } else {
           throw new Error('bad cursor');
@@ -321,12 +329,18 @@ export class OrchestraiAcpAgent {
 
   // ------------------------------------------------------------------ helpers
 
+  private advertisedAuthMethodIds(): string[] {
+    return this.clientCaps.auth?.terminal
+      ? [DEVICE_AUTH_METHOD_ID, TERMINAL_AUTH_METHOD_ID]
+      : [DEVICE_AUTH_METHOD_ID];
+  }
+
   private async requireAuth(): Promise<AuthState> {
     if (this.auth) return this.auth;
     const resolved = await resolveApiKey(this.opts.config, this.store);
     if (!resolved) {
       throw RequestError.authRequired(
-        { authMethods: [DEVICE_AUTH_METHOD_ID] },
+        { authMethods: this.advertisedAuthMethodIds() },
         'Sign in to OrchestrAI (or set ORCHESTRAI_API_KEY).',
       );
     }
@@ -337,6 +351,7 @@ export class OrchestraiAcpAgent {
   }
 
   private resetAuth(): void {
+    for (const id of [...this.sessions.keys()]) this.dropSession(id);
     this.auth?.hub.closeAll();
     this.auth = null;
   }
@@ -403,7 +418,10 @@ export class OrchestraiAcpAgent {
     if (err instanceof ApiError) {
       if (err.status === 401) {
         this.resetAuth();
-        return RequestError.authRequired({ authMethods: [DEVICE_AUTH_METHOD_ID] }, 'Your OrchestrAI API key was rejected. Sign in again.');
+        return RequestError.authRequired(
+          { authMethods: this.advertisedAuthMethodIds() },
+          'Your OrchestrAI API key was rejected. Sign in again.',
+        );
       }
       if (err.status === 404) return RequestError.resourceNotFound();
       return new RequestError(-32000, err.message, { status: err.status, code: err.code });
@@ -411,8 +429,18 @@ export class OrchestraiAcpAgent {
     return RequestError.internalError(undefined, errorMessage(err));
   }
 
-  private shutdown(): void {
-    for (const id of [...this.sessions.keys()]) this.dropSession(id);
-    this.auth?.hub.closeAll();
+  async shutdown(timeoutMs = 3000): Promise<void> {
+    if (this.shuttingDown) return this.shuttingDown;
+    this.shuttingDown = (async () => {
+      const sessions = [...this.sessions.values()];
+      this.sessions.clear();
+      await Promise.allSettled(sessions.map((s) => s.shutdown(timeoutMs)));
+      this.auth?.hub.closeAll();
+    })();
+    try {
+      await this.shuttingDown;
+    } finally {
+      this.shuttingDown = null;
+    }
   }
 }

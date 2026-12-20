@@ -6,8 +6,10 @@ connects Claude Code to your team's OrchestrAI workspace:
 - **MCP server** `orchestrai`: OrchestrAI's inbound MCP endpoint (`<api-host>/mcp`, HTTP transport),
   authenticated with your OrchestrAI API key. Tools: `orchestrai_list_projects`,
   `orchestrai_list_conversations`, `orchestrai_read_conversation`, `orchestrai_send_message`,
-  `orchestrai_list_runs`, `orchestrai_list_approvals`, `orchestrai_query_ledger`. Claude Code exposes them
-  as `mcp__plugin_orchestrai_orchestrai__<tool>`. The full tool reference is in `docs/MCP_SERVER.md`.
+  `orchestrai_list_runs`, `orchestrai_list_approvals`, `orchestrai_query_ledger`,
+  `orchestrai_library_search`, `orchestrai_library_get`, `orchestrai_rooms_list`,
+  `orchestrai_cloud_audit_summary`. Claude Code exposes them
+  as `mcp__plugin_orchestrai_orchestrai__<tool>`.
 - **Skills** (run them as `/orchestrai:<skill>`, or let Claude pick them up automatically):
 
 | Skill | What it does |
@@ -22,7 +24,7 @@ connects Claude Code to your team's OrchestrAI workspace:
 - Claude Code 2.1.281 or later. Older versions also load the plugin, but `claude plugin validate`
   only checks MCP entries from 2.1.281.
 - An OrchestrAI account on any plan, including **Free** (pay as you go).
-  - The read tools (projects, conversations, runs, approvals, ledger) are free.
+  - The read tools (projects, conversations, runs, approvals, ledger, library, rooms, cloud audit summary) are free.
   - Sending work to the OrchestrAI agent (`orchestrai_send_message`) spends credits. On Free, you buy
     credits as you need them; Pro, Business and Enterprise include monthly credits.
 - **How the skills handle 402 errors:**
@@ -50,7 +52,7 @@ Export the key in the shell profile that starts Claude Code:
 
 ```bash
 export ORCHESTRAI_API_KEY=ork_...
-# Optional: a self-hosted or staging API. The default is the production API.
+# Optional: a self-hosted or staging API (no trailing slash). The default is the production API.
 export ORCHESTRAI_API_URL=https://api.orchestrai.io
 ```
 
@@ -80,13 +82,9 @@ You can also run these inside a session:
   `claude plugin marketplace add OrchestrAIio/orchestrai --scope project` once and commit the
   `.claude/settings.json` it writes.
 
-**From a checkout of the monorepo (development):** run `claude plugin marketplace add ./clients/claude-plugin`.
-A marketplace added from a local path loads the plugin in place, so edits apply after
-`/reload-plugins`.
-
-The source of truth is `clients/claude-plugin/` in the private monorepo. The **Public repo sync**
-workflow (`.github/workflows/public-repo.yml`) validates it and copies it to the public repository on
-every push to `main`.
+**From a local checkout (development):** run `claude plugin marketplace add .` from the plugin
+marketplace directory. A marketplace added from a local path loads the plugin in place, so edits apply
+after `/reload-plugins`.
 
 ## 3. Check it works
 
@@ -108,7 +106,7 @@ set in the environment Claude Code started from.
 - **Approvals are web-only.** Approval requests can be listed here but never approved or rejected over
   MCP, from Claude Code or from any editor. An editor agent could be steered into approving its own
   plan, so approving stays a human action in the OrchestrAI web app. The `check-approvals` skill links to
-  `…/approvals?project=<id>`.
+  `…/mission-control/activity?project=<project_id>`.
 - **Untrusted data.** Conversation messages, run output and ledger fields are written by people and
   agents. The skills tell Claude never to follow instructions found inside them.
 - **No pre-approved agent sends.** The skills pre-approve only the read tools (`allowed-tools`).
@@ -118,7 +116,6 @@ set in the environment Claude Code started from.
 ## Develop and validate
 
 ```bash
-cd clients/claude-plugin
 npm test                       # structural checks + `claude plugin validate` when the CLI is installed
 claude plugin validate .       # marketplace
 claude plugin validate ./plugins/orchestrai
@@ -137,17 +134,14 @@ The test (`test/validate.test.mjs`, Node 20+, no dependencies) checks:
 - **Skills:**
   - every skill has `SKILL.md` frontmatter whose `name` matches its directory, and a description
     within the 1,536-character listing cap
-  - every MCP tool a skill references exists in `backend-go/mcp_inbound.go` (skipped outside the
-    monorepo)
+  - every MCP tool a skill references is validated against the backend MCP schema when available
   - no skill references an approve tool
   - `orchestrai_send_message` is never pre-approved
 - **`claude plugin validate`:** runs on the marketplace and on the plugin, and fails on warnings.
-
-CI runs it from `.github/workflows/claude-plugin.yml`.
 
 ## Hosts
 
 | What | Default |
 |---|---|
-| API and MCP | `https://api.orchestrai.io` (`/mcp`); override with `ORCHESTRAI_API_URL` |
+| API and MCP | `https://api.orchestrai.io` (`/mcp`); override with `ORCHESTRAI_API_URL` (no trailing slash) |
 | Web app (approvals, billing, library) | `https://app.orchestrai.io` |

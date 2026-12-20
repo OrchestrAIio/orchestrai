@@ -254,7 +254,31 @@ export class OrchestraiApi {
       }
       throw parseErrorBody(res.status, parsed, `MCP ${name} failed with HTTP ${res.status}`);
     }
-    const rpc = JSON.parse(text) as { result?: Record<string, unknown>; error?: { message?: string } };
+    const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
+    let rpcPayload = text;
+    if (contentType.includes('text/event-stream')) {
+      const dataLines: string[] = [];
+      let lastEvent = '';
+      for (const line of text.split(/\r?\n/)) {
+        if (line === '') {
+          if (dataLines.length > 0) {
+            const joined = dataLines.join('\n').trim();
+            if (joined && joined !== '[DONE]') lastEvent = joined;
+            dataLines.length = 0;
+          }
+          continue;
+        }
+        if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length > 0) {
+        const joined = dataLines.join('\n').trim();
+        if (joined && joined !== '[DONE]') lastEvent = joined;
+      }
+      rpcPayload = lastEvent;
+    }
+    const rpc = JSON.parse(rpcPayload) as { result?: Record<string, unknown>; error?: { message?: string } };
     if (rpc.error) throw new Error(rpc.error.message ?? `MCP ${name} failed`);
     const result = rpc.result ?? {};
     if (result.isError === true) throw new Error(`MCP ${name} returned an error`);
@@ -275,8 +299,14 @@ export class OrchestraiApi {
     return res.conversations ?? [];
   }
 
-  /** No single-conversation GET exists; scan the accessible list (newest first). */
+  /** Fetch a single conversation directly, falling back to list scan on older servers. */
   async findConversation(projectId: string, conversationId: string, signal?: AbortSignal): Promise<Conversation | null> {
+    try {
+      return await this.request<Conversation>('GET', this.conversationPath(projectId, conversationId), undefined, signal);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null;
+      if (!(err instanceof ApiError && (err.status === 405 || err.status === 501))) throw err;
+    }
     const pageSize = 200;
     for (let offset = 0; offset < 2000; offset += pageSize) {
       const page = await this.listConversations(projectId, pageSize, offset, signal);
@@ -291,31 +321,79 @@ export class OrchestraiApi {
     return this.request<Conversation>('POST', `${this.projectPath(projectId)}/conversations`, { title }, signal);
   }
 
+  async listMessagesPage(
+    projectId: string,
+    conversationId: string,
+    limit = 500,
+    offset = 0,
+    before?: string,
+    signal?: AbortSignal,
+  ): Promise<{ messages: ChatMessage[]; hasEarlier?: boolean }> {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (before) params.set('before', before);
+    const res = await this.request<{ messages?: ChatMessage[]; has_earlier?: boolean }>(
+      'GET',
+      `${this.conversationPath(projectId, conversationId)}/messages?${params.toString()}`,
+      undefined,
+      signal,
+    );
+    return {
+      messages: res.messages ?? [],
+      hasEarlier: typeof res.has_earlier === 'boolean' ? res.has_earlier : undefined,
+    };
+  }
+
   async listMessages(
     projectId: string,
     conversationId: string,
     limit = 500,
     offset = 0,
     signal?: AbortSignal,
+    before?: string,
   ): Promise<ChatMessage[]> {
-    const res = await this.request<{ messages?: ChatMessage[] }>(
-      'GET',
-      `${this.conversationPath(projectId, conversationId)}/messages?limit=${limit}&offset=${offset}`,
-      undefined,
-      signal,
-    );
-    return res.messages ?? [];
+    const page = await this.listMessagesPage(projectId, conversationId, limit, offset, before, signal);
+    return page.messages;
   }
 
-  /** Every message, oldest first (the endpoint caps a page at 500). */
+  /**
+   * Every message, oldest first. The backend returns the newest `limit` rows
+   * (reversed into chronological order per page) and accepts `before` (RFC 3339
+   * timestamp of the oldest row held) to page backwards.
+   */
   async listAllMessages(projectId: string, conversationId: string, signal?: AbortSignal): Promise<ChatMessage[]> {
-    const all: ChatMessage[] = [];
+    const pages: ChatMessage[][] = [];
     const pageSize = 500;
-    for (;;) {
-      const page = await this.listMessages(projectId, conversationId, pageSize, all.length, signal);
-      all.push(...page);
-      if (page.length < pageSize) return all;
+    const maxPages = 20;
+    let before: string | undefined;
+
+    for (let i = 0; i < maxPages; i += 1) {
+      const { messages: page, hasEarlier } = await this.listMessagesPage(
+        projectId,
+        conversationId,
+        pageSize,
+        0,
+        before,
+        signal,
+      );
+      if (page.length === 0) break;
+      pages.unshift(page);
+      if (hasEarlier === false) break;
+      if (hasEarlier === undefined && page.length < pageSize) break;
+      const oldest = page[0]?.created_at;
+      if (!oldest || oldest === before) break;
+      before = oldest;
     }
+
+    const seen = new Set<string>();
+    const all: ChatMessage[] = [];
+    for (const page of pages) {
+      for (const msg of page) {
+        if (seen.has(msg.id)) continue;
+        seen.add(msg.id);
+        all.push(msg);
+      }
+    }
+    return all;
   }
 
   createMessage(

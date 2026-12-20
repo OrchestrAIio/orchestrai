@@ -29,6 +29,7 @@ type User struct {
 // DeviceResult is the successful poll response.
 type DeviceResult struct {
 	APIKey string `json:"api_key"`
+	KeyID  string `json:"key_id,omitempty"`
 	User   User   `json:"user"`
 }
 

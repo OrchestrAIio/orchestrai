@@ -40,6 +40,42 @@ const ClientHeader = "X-OrchestrAI-Client"
 // DefaultClientName is this CLI's client id.
 const DefaultClientName = "ork"
 
+// SafeCheckRedirect refuses cross-origin redirects and HTTPS->HTTP downgrades
+// so Authorization: Bearer credentials can never be leaked to another host or
+// over plaintext HTTP.
+func SafeCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 {
+		return nil
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	orig := via[0].URL
+	next := req.URL
+	if orig == nil || next == nil {
+		return http.ErrUseLastResponse
+	}
+	if strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(next.Scheme, "https") {
+		return http.ErrUseLastResponse
+	}
+	if !strings.EqualFold(orig.Scheme, next.Scheme) || !strings.EqualFold(orig.Host, next.Host) {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
+
+// NewHTTPClient returns an *http.Client with a conservative timeout and
+// SafeCheckRedirect installed.
+func NewHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	return &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: SafeCheckRedirect,
+	}
+}
+
 // New returns a client for baseURL (trailing slashes removed).
 func New(baseURL, apiKey, userAgent string) *Client {
 	return &Client{
@@ -47,7 +83,7 @@ func New(baseURL, apiKey, userAgent string) *Client {
 		APIKey:     apiKey,
 		UserAgent:  userAgent,
 		ClientName: DefaultClientName,
-		HTTP:       &http.Client{Timeout: 60 * time.Second},
+		HTTP:       NewHTTPClient(60 * time.Second),
 	}
 }
 
@@ -246,7 +282,11 @@ func (c *Client) Do(ctx context.Context, req Request) (*Response, error) {
 	}
 	httpClient := c.HTTP
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = NewHTTPClient(60 * time.Second)
+	} else if httpClient.CheckRedirect == nil {
+		copied := *httpClient
+		copied.CheckRedirect = SafeCheckRedirect
+		httpClient = &copied
 	}
 	resp, err := httpClient.Do(hreq)
 	if err != nil {

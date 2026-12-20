@@ -28,6 +28,11 @@ export interface WebSocketLike {
   on(event: 'message', cb: (data: WebSocket.RawData) => void): void;
   on(event: 'close', cb: (code: number, reason: Buffer) => void): void;
   on(event: 'error', cb: (err: Error) => void): void;
+  on(event: 'pong', cb: () => void): void;
+  off?(event: string, cb: (...args: any[]) => void): void;
+  removeListener?(event: string, cb: (...args: any[]) => void): void;
+  ping?(): void;
+  terminate?(): void;
   send(data: string): void;
   close(code?: number, reason?: string): void;
   readonly readyState: number;
@@ -39,18 +44,23 @@ const defaultFactory: WebSocketFactory = (url, headers) =>
   new WebSocket(url, { headers, handshakeTimeout: 15_000, maxPayload: 4 * 1024 * 1024 });
 
 const HEARTBEAT_MS = 25_000;
+const LIVENESS_TIMEOUT_MS = HEARTBEAT_MS * 2 + 10_000;
 const MAX_BACKOFF_MS = 30_000;
 
 export class ProjectStream {
   private socket: WebSocketLike | null = null;
+  private detachSocket: (() => void) | null = null;
+  private lastActivityAt = 0;
   private listeners = new Set<WsListener>();
   private stateListeners = new Set<(connected: boolean) => void>();
   private closed = false;
+  private connecting = false;
   private attempt = 0;
   private heartbeat: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private readyPromise: Promise<void> | null = null;
   private resolveReady: (() => void) | null = null;
+  private rejectReady: ((err: Error) => void) | null = null;
   private _userId: string | null = null;
   private _connected = false;
 
@@ -60,7 +70,12 @@ export class ProjectStream {
     private readonly log: Logger,
     private readonly userAgent: string,
     private readonly factory: WebSocketFactory = defaultFactory,
+    private readonly onPermanentClose?: () => void,
   ) {}
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
 
   get userId(): string | null {
     return this._userId;
@@ -80,18 +95,58 @@ export class ProjectStream {
     return () => this.stateListeners.delete(listener);
   }
 
-  /** Resolves once the socket is open (first connection), rejects if the first ticket fails. */
+  /** Resolves once the socket is open (or reconnected), rejects on permanent close/auth failure. */
   start(): Promise<void> {
+    if (this._connected) return Promise.resolve();
+    if (this.closed) return Promise.reject(new Error(`WebSocket stream for project ${this.projectId} is closed`));
     if (!this.readyPromise) {
       this.readyPromise = new Promise<void>((resolve, reject) => {
         this.resolveReady = resolve;
-        this.connect().catch((err) => {
-          this.readyPromise = null;
-          reject(err);
-        });
+        this.rejectReady = reject;
       });
+      if (!this.connecting && !this.reconnectTimer && !this.socket) {
+        this.connect().catch((err) => {
+          const status = (err as { status?: number } | null)?.status;
+          if (status === 401 || status === 403) {
+            this.log.warn(`ws auth rejected (${status}) for project ${this.projectId}; stopping reconnects`);
+            this.markPermanentlyClosed(`WebSocket auth rejected (${status}) for project ${this.projectId}`);
+            return;
+          }
+          const error = err instanceof Error ? err : new Error(String(err));
+          this.log.warn(`ws connect failed for project ${this.projectId}: ${error.message}; scheduling reconnect`);
+          this.rejectPending(error);
+          this.scheduleReconnect();
+        });
+      }
     }
     return this.readyPromise;
+  }
+
+  private resolvePending(): void {
+    const resolve = this.resolveReady;
+    this.resolveReady = null;
+    this.rejectReady = null;
+    resolve?.();
+  }
+
+  private rejectPending(err: Error): void {
+    const reject = this.rejectReady;
+    this.resolveReady = null;
+    this.rejectReady = null;
+    this.readyPromise = null;
+    reject?.(err);
+  }
+
+  private markPermanentlyClosed(reason: string): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.stopHeartbeat();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.onPermanentClose?.();
+    this.rejectPending(new Error(reason));
   }
 
   private wsUrl(ticket: string): string {
@@ -105,25 +160,36 @@ export class ProjectStream {
   }
 
   private async connect(): Promise<void> {
-    if (this.closed) return;
-    const { ticket } = await this.api.createWsTicket();
+    if (this.closed || this.connecting) return;
+    this.connecting = true;
+    let ticket: string;
+    try {
+      ({ ticket } = await this.api.createWsTicket());
+    } finally {
+      this.connecting = false;
+    }
     this._userId = userIdFromTicket(ticket) ?? this._userId;
     if (this.closed) return;
     // No Authorization header on purpose (see module comment).
     const socket = this.factory(this.wsUrl(ticket), { 'User-Agent': this.userAgent });
     this.socket = socket;
-    socket.on('open', () => {
+    const onOpen = () => {
+      if (this.socket !== socket || this.closed) return;
       this.attempt = 0;
       this._connected = true;
+      this.lastActivityAt = Date.now();
       this.log.debug(`ws connected for project ${this.projectId}`);
       this.startHeartbeat();
       for (const l of this.stateListeners) l(true);
-      if (this.resolveReady) {
-        this.resolveReady();
-        this.resolveReady = null;
-      }
-    });
-    socket.on('message', (raw) => {
+      this.resolvePending();
+    };
+    const onPong = () => {
+      if (this.socket !== socket || this.closed) return;
+      this.lastActivityAt = Date.now();
+    };
+    const onMessage = (raw: WebSocket.RawData) => {
+      if (this.socket !== socket || this.closed) return;
+      this.lastActivityAt = Date.now();
       let msg: WsEnvelope;
       try {
         msg = JSON.parse(raw.toString()) as WsEnvelope;
@@ -138,25 +204,48 @@ export class ProjectStream {
           this.log.error(`ws listener failed: ${errorMessage(err)}`);
         }
       }
-    });
-    socket.on('error', (err) => {
+    };
+    const onError = (err: Error) => {
       this.log.debug(`ws error for project ${this.projectId}: ${err.message}`);
-    });
-    socket.on('close', (code) => {
+    };
+    const detach = () => {
+      const remove = socket.off?.bind(socket) ?? socket.removeListener?.bind(socket);
+      if (!remove) return;
+      remove('open', onOpen);
+      remove('pong', onPong);
+      remove('message', onMessage);
+      remove('close', onClose);
+      remove('error', onError);
+      // Keep a no-op error listener so late socket errors during teardown do not crash Node.
+      socket.on('error', () => undefined);
+    };
+    const onClose = (code: number) => {
+      detach();
+      if (this.detachSocket === detach) this.detachSocket = null;
       this.stopHeartbeat();
       const wasConnected = this._connected;
       this._connected = false;
       if (this.socket === socket) this.socket = null;
-      if (wasConnected) for (const l of this.stateListeners) l(false);
+      if (wasConnected) {
+        // Clear resolved readyPromise so subsequent waitForStream() calls wait for reconnection.
+        this.readyPromise = null;
+        for (const l of this.stateListeners) l(false);
+      }
       if (this.closed) return;
       if (code === 4401 || code === 4403) {
-        this.closed = true;
         this.log.warn(`ws rejected (${code}) for project ${this.projectId}; stopping reconnects`);
+        this.markPermanentlyClosed(`WebSocket authentication rejected (${code}) for project ${this.projectId}`);
         return;
       }
       this.log.debug(`ws closed (${code}) for project ${this.projectId}; reconnecting`);
       this.scheduleReconnect();
-    });
+    };
+    this.detachSocket = detach;
+    socket.on('open', onOpen);
+    socket.on('pong', onPong);
+    socket.on('message', onMessage);
+    socket.on('error', onError);
+    socket.on('close', onClose);
   }
 
   private scheduleReconnect(): void {
@@ -168,8 +257,8 @@ export class ProjectStream {
       this.connect().catch((err) => {
         const status = (err as { status?: number } | null)?.status;
         if (status === 401 || status === 403) {
-          this.closed = true;
           this.log.warn(`ws auth rejected (${status}) for project ${this.projectId}; stopping reconnects`);
+          this.markPermanentlyClosed(`WebSocket auth rejected (${status}) for project ${this.projectId}`);
           return;
         }
         this.log.warn(`ws reconnect failed for project ${this.projectId}: ${errorMessage(err)}`);
@@ -182,12 +271,23 @@ export class ProjectStream {
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.heartbeat = setInterval(() => {
-      if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      const socket = this.socket;
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      if (typeof socket.ping === 'function' && this.lastActivityAt > 0 && Date.now() - this.lastActivityAt > LIVENESS_TIMEOUT_MS) {
+        this.log.warn(`ws liveness timeout for project ${this.projectId}; reconnecting`);
         try {
-          this.socket.send(JSON.stringify({ type: 'heartbeat' }));
-        } catch (err) {
-          this.log.debug(`ws heartbeat failed: ${errorMessage(err)}`);
+          if (socket.terminate) socket.terminate();
+          else socket.close(4000, 'liveness timeout');
+        } catch {
+          // ignore
         }
+        return;
+      }
+      try {
+        socket.send(JSON.stringify({ type: 'heartbeat' }));
+        socket.ping?.();
+      } catch (err) {
+        this.log.debug(`ws heartbeat failed: ${errorMessage(err)}`);
       }
     }, HEARTBEAT_MS);
     this.heartbeat.unref?.();
@@ -199,14 +299,33 @@ export class ProjectStream {
   }
 
   close(): void {
+    const wasClosed = this.closed;
     this.closed = true;
+    this._connected = false;
     this.stopHeartbeat();
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
-    this.socket?.close(1000, 'bridge closing');
+    const socket = this.socket;
     this.socket = null;
+    this.detachSocket?.();
+    this.detachSocket = null;
+    if (socket) {
+      try {
+        if (socket.readyState === WebSocket.CONNECTING && socket.terminate) {
+          socket.terminate();
+        } else {
+          socket.close(1000, 'bridge closing');
+        }
+      } catch {
+        // ignore errors during close
+      }
+    }
     this.listeners.clear();
     this.stateListeners.clear();
+    if (!wasClosed) {
+      this.onPermanentClose?.();
+    }
+    this.rejectPending(new Error(`WebSocket stream for project ${this.projectId} closed`));
   }
 }
 
@@ -223,18 +342,28 @@ export class StreamHub {
 
   acquire(projectId: string): ProjectStream {
     const existing = this.streams.get(projectId);
-    if (existing) {
+    if (existing && !existing.stream.isClosed) {
       existing.refs += 1;
       return existing.stream;
     }
-    const stream = new ProjectStream(projectId, this.api, this.log, this.userAgent, this.factory);
+    if (existing) {
+      this.streams.delete(projectId);
+    }
+    let stream: ProjectStream;
+    stream = new ProjectStream(projectId, this.api, this.log, this.userAgent, this.factory, () => {
+      const current = this.streams.get(projectId);
+      if (current?.stream === stream) {
+        this.streams.delete(projectId);
+      }
+    });
     this.streams.set(projectId, { stream, refs: 1 });
     return stream;
   }
 
-  release(projectId: string): void {
+  release(projectId: string, stream?: ProjectStream): void {
     const entry = this.streams.get(projectId);
     if (!entry) return;
+    if (stream && entry.stream !== stream) return;
     entry.refs -= 1;
     if (entry.refs <= 0) {
       entry.stream.close();
