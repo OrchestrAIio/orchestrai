@@ -130,8 +130,18 @@ orchestrai runner start --project <project-id>
    pairing with `orchestrai runner status --project <project-id>`.
    Use `orchestrai workflows run <id> --project <project-id> --wait` to run it.
 
-The choice applies to your executions of that workflow or a schedule you
-created. Other users keep their own settings. Workflows send agent prompts
+Choose **Project default** to cover your workflow runs and schedules in a
+project, including new automations. Individual choices take precedence.
+Choose **Use project default** on an automation to remove its override.
+
+For several projects, start a runner process for each project under the
+same CLI login. From **Personal runner**, check the list of project names
+and device IDs, then select **Set defaults**. This copies the selected
+settings to the listed projects you own in this workspace. A project
+must have one unambiguous online device for that login. Projects added
+later need their own setup. Other users keep their own settings.
+
+Workflows send agent prompts
 and upstream context to the runner. Schedules send their prompt. The
 runner invokes one native client per task in a temporary directory and
 returns the answer to OrchestrAI. It does not edit your checkout. Provide
