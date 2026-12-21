@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -1040,8 +1041,51 @@ func (a *App) libraryShow(ctx context.Context, args []string) error {
 	return nil
 }
 
+// The library service uses the first unencoded Markdown link when a file
+// has no explicit reference. Validate this before both dry runs and uploads.
+var documentLink = regexp.MustCompile(`https?://[^\s<>()"'\]]+`)
+
+func checkDocument(prep *library.Prepared, ref string) error {
+	if prep.Kind != "doc" {
+		if ref != "" {
+			return usagef("--doc-url only applies to documents")
+		}
+		return nil
+	}
+	if ref != "" {
+		if prep.URL != "" {
+			return usagef("use a document URL or a file with --doc-url, not both")
+		}
+		prep.URL = strings.TrimSpace(ref)
+	}
+	if prep.URL == "" {
+		for _, file := range prep.Files {
+			if file.Encoding != "" {
+				continue
+			}
+			if m := documentLink.FindString(file.Content); m != "" {
+				prep.URL = strings.TrimRight(m, ".,);>]")
+				break
+			}
+		}
+	}
+	u, err := url.Parse(prep.URL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+		return usagef("provide a public or team HTTP(S) reference without credentials via --doc-url or a link in the file")
+	}
+	if len(library.ScanSecrets("url", prep.URL)) != 0 {
+		return usagef("document reference may contain a secret")
+	}
+	purpose, _ := prep.Metadata["purpose"].(string)
+	if strings.TrimSpace(purpose) == "" && strings.TrimSpace(prep.Description) == "" {
+		return usagef("provide the document purpose with --description")
+	}
+	return nil
+}
+
 func (a *App) libraryPublish(ctx context.Context, args []string) error {
 	fs := a.flags("library publish", "<path|url> [--scope team|org|community] [--kind …] [flags]")
+	docURL := fs.String("doc-url", "", "HTTP(S) reference for a document file (default: first link in the file)")
 	scope := fs.String("scope", "team", "team, org or community")
 	kind := fs.String("kind", "", "item kind (inferred when omitted): "+strings.Join(library.Kinds, ", "))
 	name := fs.String("name", "", "display name (default: front matter name or file name)")
@@ -1077,6 +1121,9 @@ func (a *App) libraryPublish(ctx context.Context, args []string) error {
 	}
 	if *desc != "" {
 		prep.Description = *desc
+	}
+	if err := checkDocument(prep, *docURL); err != nil {
+		return err
 	}
 	if *dry {
 		total := 0
