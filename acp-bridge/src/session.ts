@@ -40,6 +40,7 @@ import {
 } from './render.js';
 import type { SessionIndex } from './session-ids.js';
 import type { ProjectStream, StreamHub, WsEnvelope } from './stream.js';
+import { VisualTextFilter } from './visual-text.js';
 
 export const PROJECT_CONFIG_ID = 'project';
 const NO_PROJECT_VALUE = '__choose__';
@@ -82,6 +83,8 @@ interface Turn {
   abort: AbortController;
   runIds: Set<string>;
   replyText: string;
+  /** The reply as the editor shows it: charts become text tables. */
+  shown: VisualTextFilter;
   replyAcpId: string;
   replyServerId: string | null;
   replyCreating: Promise<void> | null;
@@ -122,6 +125,7 @@ export class BridgeSession {
   private pendingFlush: Promise<void> | null = null;
   private runs = new Map<string, RunState>();
   private foreignReplyId: string | null = null;
+  private foreignShown = new VisualTextFilter();
   private skipForeignAssistant = 0;
   private syncTimer: NodeJS.Timeout | null = null;
   private syncQueued = false;
@@ -496,6 +500,7 @@ export class BridgeSession {
       abort,
       runIds: new Set([conversationId]),
       replyText: '',
+      shown: new VisualTextFilter(),
       replyAcpId: `reply-${randomUUID()}`,
       replyServerId: null,
       replyCreating: null,
@@ -510,6 +515,7 @@ export class BridgeSession {
     };
     this.turn = turn;
     this.foreignReplyId = null;
+    this.foreignShown = new VisualTextFilter();
     return turn;
   }
 
@@ -535,6 +541,7 @@ export class BridgeSession {
     if (turn.idleTimer) clearTimeout(turn.idleTimer);
     if (turn.graceTimer) clearTimeout(turn.graceTimer);
     this.turn = null;
+    this.emitReply(turn.replyAcpId, turn.shown.end()).catch(() => undefined);
     const flushPromise = this.flushReply(turn, reason === 'cancelled').finally(() => {
       if (turn.replyText.trim()) this.pushTranscript({ role: 'assistant', content: turn.replyText });
       if (this.pendingFlush === flushPromise) this.pendingFlush = null;
@@ -560,8 +567,13 @@ export class BridgeSession {
     if (!delta) return;
     turn.replyText += delta;
     turn.replyDirty = true;
-    await this.deps.emit({ sessionUpdate: 'agent_message_chunk', messageId: turn.replyAcpId, content: text(delta) });
+    await this.emitReply(turn.replyAcpId, turn.shown.write(delta));
     this.schedulePersist(turn);
+  }
+
+  private async emitReply(messageId: string, shown: string): Promise<void> {
+    if (!shown) return;
+    await this.deps.emit({ sessionUpdate: 'agent_message_chunk', messageId, content: text(shown) });
   }
 
   private async sayInTurn(turn: Turn, message: string): Promise<void> {
@@ -735,8 +747,9 @@ export class BridgeSession {
         // Their client persists this reply; skip it when the sync sees it.
         if (runId === this.conversationId) this.skipForeignAssistant += 1;
       }
-      await this.deps.emit({ sessionUpdate: 'agent_message_chunk', messageId: this.foreignReplyId, content: text(delta) });
+      await this.emitReply(this.foreignReplyId, this.foreignShown.write(delta));
     }
+    if (finish && this.foreignReplyId) await this.emitReply(this.foreignReplyId, this.foreignShown.end());
     if (finish && runId === this.conversationId) this.foreignReplyId = null;
   }
 

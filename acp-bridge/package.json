@@ -35,7 +35,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "npm run build && node --test --import tsx --test-concurrency=1 test/units.test.ts test/registry.test.ts test/session.test.ts test/e2e.test.ts",
+    "test": "npm run build && node --test --import tsx --test-concurrency=1 test/units.test.ts test/visual-text.test.ts test/registry.test.ts test/session.test.ts test/e2e.test.ts",
     "prepublishOnly": "npm run typecheck && npm test"
   },
   "dependencies": {

@@ -65,6 +65,7 @@ Commit `.orchestrai/config.json` (project id and API URL, no secrets) and
 | `runner providers` / `runner start [--once]` / `runner status` | Discover native models, process personal automation tasks, or inspect device status and routing. |
 | `ask "<question>" [--conversation <id>] [--timeout 10m]` | Sends the question to the team agent and streams the reply. Use `-` to read the question from stdin. |
 | `rooms list` / `rooms open <id> [--editor vscode\|cursor\|windsurf\|vscodium\|browser] [--print]` | Lists live co-coding rooms or opens one in the editor extension or the browser. |
+| `config check [file] [--path <file>] [--strict] [--json]` | Validates `orchestrai.json`, the repository config the coding agent reads, offline. Exits 6 when the file is invalid and, with `--strict`, 1 when it has unknown keys. `--path` says whether the agent may change a path. |
 | `version` | Prints the version. |
 
 Every project-scoped command accepts `--project <id>` and `--api-url <url>`.

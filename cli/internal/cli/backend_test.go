@@ -42,6 +42,7 @@ type fakeBackend struct {
 	bundleLimit   bool // respond 402 to bundle requests
 	chatRequest   map[string]any
 	chatLimit     bool
+	askReply      []string // pieces of the streamed reply; default "Hello team!"
 	bundleGets    int
 	notModified   int
 	reports       []map[string]any
@@ -359,8 +360,17 @@ func newFakeBackend(t *testing.T) *fakeBackend {
 				_ = c.Write(ctx, websocket.MessageText, b)
 			}
 			send(map[string]any{"type": "tokens", "run_id": "someone-else", "data": map[string]any{"run_id": "someone-else", "tokens": map[string]any{"delta": "IGNORED"}}})
-			send(map[string]any{"type": "tokens", "run_id": conv, "data": map[string]any{"run_id": conv, "tokens": map[string]any{"delta": "Hello "}}})
-			send(map[string]any{"type": "tokens", "run_id": conv, "data": map[string]any{"run_id": conv, "tokens": map[string]any{"delta": "team!", "finish_reason": "stop"}}})
+			pieces := fb.askReply
+			if len(pieces) == 0 {
+				pieces = []string{"Hello ", "team!"}
+			}
+			for i, piece := range pieces {
+				tokens := map[string]any{"delta": piece}
+				if i == len(pieces)-1 {
+					tokens["finish_reason"] = "stop"
+				}
+				send(map[string]any{"type": "tokens", "run_id": conv, "data": map[string]any{"run_id": conv, "tokens": tokens}})
+			}
 		}()
 		writeJSON(w, 202, map[string]any{"success": true, "conversation_id": conv})
 	}))

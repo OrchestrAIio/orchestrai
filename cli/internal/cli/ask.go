@@ -330,7 +330,7 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 		}
 		if perr := a.printJSON(map[string]any{
 			"conversation_id": conversationID,
-			"reply":           reply,
+			"reply":           degradeVisuals(reply, false),
 			"outcome":         outcome,
 		}); perr != nil {
 			return perr
@@ -362,7 +362,15 @@ func (a *App) cmdAsk(ctx context.Context, args []string) error {
 // streaming output is suppressed and only the accumulated reply is returned.
 func (a *App) streamReply(ctx context.Context, conn *websocket.Conn, conversationID string, quiet bool) (string, string, error) {
 	known := map[string]bool{conversationID: true}
+	// reply keeps the text as sent (it is saved to the conversation, where the
+	// web app draws its charts); the terminal gets each chart as a text table.
 	var reply strings.Builder
+	shown := &visualTextFilter{emit: func(s string) {
+		if !quiet {
+			fmt.Fprint(a.Stdout, s)
+		}
+	}}
+	defer shown.Flush()
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
@@ -398,16 +406,12 @@ func (a *App) streamReply(ctx context.Context, conn *websocket.Conn, conversatio
 					if remaining > 0 {
 						chunk := delta[:remaining]
 						reply.WriteString(chunk)
-						if !quiet {
-							fmt.Fprint(a.Stdout, chunk)
-						}
+						shown.Write(chunk)
 					}
 					return reply.String(), "", fmt.Errorf("live stream reply exceeded %d-byte safety limit", maxAskReplyBytes)
 				}
 				reply.WriteString(delta)
-				if !quiet {
-					fmt.Fprint(a.Stdout, delta)
-				}
+				shown.Write(delta)
 			}
 			fin := td.Tokens.FinishReason
 			if fin == "" {

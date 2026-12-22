@@ -114,6 +114,7 @@ func commands() []command {
 		{"remove", "Uninstall a library item from the team space, then sync", (*App).cmdRemove},
 		{"library", "Browse, search and publish library items (list|search|show|publish)", (*App).cmdLibrary},
 		{"check", "Scan this repository locally for infra & secret readiness issues (offline, free)", (*App).cmdCheck},
+		{"config", "Validate this repository's orchestrai.json (check)", (*App).cmdConfig},
 		{"audit", "Show read-only cloud cost savings and security audit findings", (*App).cmdAudit},
 		{"pulse", "Show the Founder Daily Pulse briefing and top actions", (*App).cmdPulse},
 		{"launch", "Manage Launch Studio demo cuts & launch packs (list|create|export)", (*App).cmdLaunch},

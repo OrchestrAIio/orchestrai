@@ -9,6 +9,7 @@
  */
 import type { ContentBlock, PlanEntry, SessionUpdate, ToolCallStatus } from '@agentclientprotocol/sdk';
 import type { ChatMessage } from './api.js';
+import { visualsToText } from './visual-text.js';
 
 export interface RenderContext {
   myUserId: string | null;
@@ -206,7 +207,7 @@ export function messageToUpdates(msg: ChatMessage, ctx: RenderContext): SessionU
     }
     case 'assistant': {
       const parts: string[] = [];
-      if (content.trim()) parts.push(content);
+      if (content.trim()) parts.push(visualsToText(content));
       const interaction = interactionText(metadata.interaction);
       if (interaction) parts.push(interaction);
       if (parts.length === 0) return [];
