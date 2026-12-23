@@ -46,7 +46,7 @@ func TestCmdKeysStatusAndOpen(t *testing.T) {
 					"last4":            "1234",
 					"status":           "active",
 					"version":          1,
-					"reachable_models": []string{"claude-sonnet-5.5"},
+					"reachable_models": []string{"claude-sonnet-5.6"},
 				},
 			},
 		})
